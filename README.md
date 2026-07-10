@@ -83,3 +83,111 @@ The fast paths are in Rust/JNI, not Java:
 - 8-bit search uses exact byte-code centroid scoring with a NEON-precomputed query LUT.
 
 Java handles UI, download progress, and table rendering only.
+
+---
+
+## TurboVec Android Library API (`com.turbovec.lib`)
+
+A high-performance Android library AAR containing the quantized vector index `TurboVecIndex` with stable external `long` IDs.
+
+### Installation
+
+Copy the release AAR from [releases/android/turbovec-lib-release.aar](releases/android/turbovec-lib-release.aar) into your project's `libs` folder, and add it to your `build.gradle` dependencies:
+
+```groovy
+dependencies {
+    implementation files('libs/turbovec-lib-release.aar')
+}
+```
+
+Ensure your app targets the `arm64-v8a` ABI in your `build.gradle`:
+
+```groovy
+android {
+    defaultConfig {
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+    }
+}
+```
+
+### API Usage Example
+
+```java
+import com.turbovec.lib.TurboVecIndex;
+
+// 1. Instantiate the index (if file exists, it auto-loads it; otherwise creates a fresh one)
+String indexPath = context.getFilesDir() + "/vectors.tvim";
+int dim = 384;      // Dimension must be positive and a multiple of 8
+int bitWidth = 4;   // Quantization bits (2, 3, 4, or 8)
+
+try (TurboVecIndex index = new TurboVecIndex(dim, bitWidth, indexPath)) {
+
+    // 2. Insert vectors with stable external long IDs (writes are thread-safe / synchronized)
+    float[] vectors = new float[] { /* 5 * 384 flat float values */ };
+    long[] ids = new long[] { 101L, 102L, 103L, 104L, 105L };
+    index.add(vectors, dim, ids);
+
+    // Warm native search caches (optional, avoids cold-first-query latency)
+    index.prepare();
+
+    // 3. Search Top-K nearest neighbors (reads are lock-free / non-synchronized)
+    float[] query = new float[] { /* 384-d query vector */ };
+    int k = 3;
+    float[] outScores = new float[k]; // pre-allocated
+    long[] outIds = new long[k];      // pre-allocated
+    
+    int resultCount = index.search(query, k, outScores, outIds);
+    for (int i = 0; i < resultCount; i++) {
+        System.out.println("Rank " + (i + 1) + ": ID=" + outIds[i] + ", Score=" + outScores[i]);
+    }
+
+    // 4. Delete vectors by stable ID (writes are thread-safe / synchronized)
+    boolean removed = index.remove(103L);
+    int batchRemoved = index.removeAll(new long[]{ 104L, 105L });
+
+    // 5. Persist changes to disk (writes are thread-safe / synchronized)
+    index.save(); // saves to the constructor-provided path
+} catch (IOException e) {
+    e.printStackTrace();
+}
+```
+
+### Complete Class Reference
+
+#### Constructors & Loaders
+- `public TurboVecIndex(int dim, int bitWidth, String filePath) throws IOException`  
+  Constructs a new index. If the file at `filePath` exists, it automatically loads it instead of creating a fresh one.
+- `public static TurboVecIndex create(int dim, int bitWidth)`  
+  Creates a new empty in-memory index without a default file path.
+- `public static TurboVecIndex load(String filePath) throws IOException`  
+  Loads an existing index file from disk.
+
+#### Mutation (Synchronized)
+- `public synchronized void add(float[] vectors, int dim, long[] ids)`  
+  Adds `n` vectors (flat array of size `n * dim`) each mapped to a unique external ID.
+- `public synchronized boolean remove(long id)`  
+  Removes the vector with the given stable ID. Returns `true` if found and removed.
+- `public synchronized int removeAll(long[] ids)`  
+  Removes multiple vectors. Returns the count of successfully removed elements.
+- `public synchronized void save() throws IOException`  
+  Saves the index to the file path supplied at construction.
+- `public synchronized void save(String filePath) throws IOException`  
+  Saves the index to a new file path.
+- `public synchronized void prepare()`  
+  Pre-builds the internal search structures (blocked layout, centroid codebook, rotation matrices) to avoid query latency on first search.
+- `public synchronized void close()`  
+  Frees native heap memory immediately (also handled by try-with-resources).
+
+#### Search & Query (Lock-Free)
+- `public int search(float[] queries, int k, float[] scores, long[] ids)`  
+  Searches for the nearest neighbors. Fills `scores` and `ids` arrays (which must be pre-allocated to size `queryCount * k`) and returns the number of filled results.
+- `public boolean contains(long id)`  
+  Checks if the stable ID exists in the index.
+- `public int size()`  
+  Returns the number of vectors in the index.
+- `public int dim()`  
+  Returns the vector dimensionality.
+- `public int bitWidth()`  
+  Returns the storage bit width (2, 3, 4, or 8).

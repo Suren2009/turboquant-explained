@@ -614,3 +614,315 @@ fn human_count(n: usize) -> String {
         n.to_string()
     }
 }
+
+// ─── IdMapIndex JNI (com.turbovec.lib.TurboVecIndex) ─────────────────────────
+
+use jni::objects::{JFloatArray, JLongArray};
+use jni::sys::{jboolean, jint, jlong};
+use turbovec::IdMapIndex;
+
+unsafe fn id_map_ref<'a>(handle: jlong) -> Result<&'a IdMapIndex, String> {
+    if handle == 0 {
+        return Err("native turbovec id-map handle is null".to_string());
+    }
+    Ok(&*(handle as *const IdMapIndex))
+}
+
+unsafe fn id_map_mut<'a>(handle: jlong) -> Result<&'a mut IdMapIndex, String> {
+    if handle == 0 {
+        return Err("native turbovec id-map handle is null".to_string());
+    }
+    Ok(&mut *(handle as *mut IdMapIndex))
+}
+
+fn throw_ex(env: &mut JNIEnv<'_>, class_name: &str, msg: &str) {
+    if !env.exception_check().unwrap_or(false) {
+        let _ = env.throw_new(class_name, msg);
+    }
+}
+
+fn read_string_val(env: &mut JNIEnv<'_>, jstr: &JString<'_>) -> Result<String, String> {
+    let s: String = env
+        .get_string(jstr)
+        .map_err(|e| format!("invalid JString: {e}"))?
+        .into();
+    Ok(s)
+}
+
+fn read_float_array(env: &mut JNIEnv<'_>, array: &JFloatArray<'_>) -> Result<Vec<f32>, String> {
+    let len = env.get_array_length(array).map_err(|e| e.to_string())? as usize;
+    let mut values = vec![0.0f32; len];
+    env.get_float_array_region(array, 0, &mut values)
+        .map_err(|e| e.to_string())?;
+    Ok(values)
+}
+
+fn read_long_array(env: &mut JNIEnv<'_>, array: &JLongArray<'_>) -> Result<Vec<u64>, String> {
+    let len = env.get_array_length(array).map_err(|e| e.to_string())? as usize;
+    let mut values = vec![0i64; len];
+    env.get_long_array_region(array, 0, &mut values)
+        .map_err(|e| e.to_string())?;
+    Ok(values.into_iter().map(|v| v as u64).collect())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapNew(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    dim: jint,
+    bit_width: jint,
+) -> jlong {
+    if dim <= 0 {
+        throw_ex(&mut env, "java/lang/IllegalArgumentException", "dim must be positive");
+        return 0;
+    }
+    if bit_width <= 0 {
+        throw_ex(&mut env, "java/lang/IllegalArgumentException", "bit_width must be positive");
+        return 0;
+    }
+    match IdMapIndex::new(dim as usize, bit_width as usize) {
+        Ok(index) => Box::into_raw(Box::new(index)) as jlong,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalArgumentException", &format!("{e:?}"));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapLoad(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    path: JString<'_>,
+) -> jlong {
+    let path_str = match read_string_val(&mut env, &path) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_ex(&mut env, "java/io/IOException", &e);
+            return 0;
+        }
+    };
+    match IdMapIndex::load(&path_str) {
+        Ok(index) => Box::into_raw(Box::new(index)) as jlong,
+        Err(e) => {
+            throw_ex(&mut env, "java/io/IOException", &format!("{e:?}"));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapFree(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe {
+            drop(Box::from_raw(handle as *mut IdMapIndex));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapAdd(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    vectors: JFloatArray<'_>,
+    dim: jint,
+    ids: JLongArray<'_>,
+) {
+    let index = match unsafe { id_map_mut(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return;
+        }
+    };
+    let vectors_vec = match read_float_array(&mut env, &vectors) {
+        Ok(v) => v,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalArgumentException", &e);
+            return;
+        }
+    };
+    let ids_vec = match read_long_array(&mut env, &ids) {
+        Ok(v) => v,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalArgumentException", &e);
+            return;
+        }
+    };
+    if let Err(e) = index.add_with_ids_2d(&vectors_vec, dim as usize, &ids_vec) {
+        throw_ex(&mut env, "java/lang/IllegalArgumentException", &format!("{e:?}"));
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearch(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    queries: JFloatArray<'_>,
+    k: jint,
+    out_scores: JFloatArray<'_>,
+    out_ids: JLongArray<'_>,
+) -> jint {
+    let index = match unsafe { id_map_ref(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return 0;
+        }
+    };
+    let queries_vec = match read_float_array(&mut env, &queries) {
+        Ok(v) => v,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalArgumentException", &e);
+            return 0;
+        }
+    };
+    if k < 0 {
+        throw_ex(&mut env, "java/lang/IllegalArgumentException", "k must be non-negative");
+        return 0;
+    }
+    let (scores, ids) = index.search(&queries_vec, k as usize);
+    let count = scores.len() as jint;
+    if count > 0 {
+        if let Err(e) = env.set_float_array_region(&out_scores, 0, &scores) {
+            throw_ex(&mut env, "java/lang/RuntimeException", &e.to_string());
+            return 0;
+        }
+        let ids_i64: Vec<i64> = ids.into_iter().map(|id| id as i64).collect();
+        if let Err(e) = env.set_long_array_region(&out_ids, 0, &ids_i64) {
+            throw_ex(&mut env, "java/lang/RuntimeException", &e.to_string());
+            return 0;
+        }
+    }
+    count
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapRemove(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    id: jlong,
+) -> jboolean {
+    let index = match unsafe { id_map_mut(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return 0;
+        }
+    };
+    if index.remove(id as u64) { 1u8 } else { 0u8 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapWrite(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    path: JString<'_>,
+) {
+    let index = match unsafe { id_map_ref(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return;
+        }
+    };
+    let path_str = match read_string_val(&mut env, &path) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_ex(&mut env, "java/io/IOException", &e);
+            return;
+        }
+    };
+    if let Err(e) = index.write(&path_str) {
+        throw_ex(&mut env, "java/io/IOException", &format!("{e:?}"));
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapPrepare(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    let index = match unsafe { id_map_ref(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return;
+        }
+    };
+    index.prepare();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSize(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jint {
+    let index = match unsafe { id_map_ref(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return 0;
+        }
+    };
+    index.len() as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapDim(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jint {
+    let index = match unsafe { id_map_ref(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return 0;
+        }
+    };
+    index.dim() as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapBitWidth(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jint {
+    let index = match unsafe { id_map_ref(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return 0;
+        }
+    };
+    index.bit_width() as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapContains(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    id: jlong,
+) -> jboolean {
+    let index = match unsafe { id_map_ref(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return 0;
+        }
+    };
+    if index.contains(id as u64) { 1u8 } else { 0u8 }
+}

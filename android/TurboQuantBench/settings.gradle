@@ -15,4 +15,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "TurboQuantBench"
-include ":app"
+include ":app"                // existing benchmark app — untouched
+include ":turbovec-lib"       // new: IdMapIndex AAR library
+include ":sample-app"         // new: full-featured interactive sample app
