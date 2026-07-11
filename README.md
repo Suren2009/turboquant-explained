@@ -12,6 +12,7 @@ https://ravisankarg.github.io/turboquant-explained/
 - `turbovec/`: cloned and extended Rust TurboVec/TurboQuant implementation.
 - `android/TurboQuantBench/`: Android app that calls the Rust search/index code through JNI.
 - `releases/android/TurboQuantBench-release.apk`: release APK tested on Samsung Galaxy S25 Ultra.
+- `releases/android/turbovec-lib-release.aar`: pre-built Android library AAR for embedding TurboVecIndex in your own app.
 - `docs/ANDROID_APP.md`: app usage, build, and implementation notes.
 - `docs/BENCHMARK_RESULTS.md`: S25 Ultra benchmark results and KPI definitions.
 
@@ -92,7 +93,7 @@ A high-performance Android library AAR containing the quantized vector index `Tu
 
 ### Installation
 
-Copy the release AAR from [releases/android/turbovec-lib-release.aar](releases/android/turbovec-lib-release.aar) into your project's `libs` folder, and add it to your `build.gradle` dependencies:
+Copy the release AAR from [releases/android/turbovec-lib-release.aar](releases/android/turbovec-lib-release.aar) into your project's `libs/` folder and declare the dependency in `build.gradle`:
 
 ```groovy
 dependencies {
@@ -100,7 +101,7 @@ dependencies {
 }
 ```
 
-Ensure your app targets the `arm64-v8a` ABI in your `build.gradle`:
+Ensure your app targets the `arm64-v8a` ABI:
 
 ```groovy
 android {
@@ -112,57 +113,97 @@ android {
 }
 ```
 
+### Build the AAR yourself
+
+```bash
+cd android/TurboQuantBench
+.\gradlew.bat :turbovec-lib:assembleRelease
+# output: turbovec-lib/build/outputs/aar/turbovec-lib-release.aar
+```
+
 ### API Usage Example
 
 ```java
 import com.turbovec.lib.TurboVecIndex;
+import com.turbovec.lib.SearchResult;
 
-// 1. Instantiate the index (if file exists, it auto-loads it; otherwise creates a fresh one)
 String indexPath = context.getFilesDir() + "/vectors.tvim";
-int dim = 384;      // Dimension must be positive and a multiple of 8
-int bitWidth = 4;   // Quantization bits (2, 3, 4, or 8)
 
-try (TurboVecIndex index = new TurboVecIndex(dim, bitWidth, indexPath)) {
+try (TurboVecIndex index = new TurboVecIndex(384, 4, indexPath)) {
 
-    // 2. Insert vectors with stable external long IDs (writes are thread-safe / synchronized)
-    float[] vectors = new float[] { /* 5 * 384 flat float values */ };
-    long[] ids = new long[] { 101L, 102L, 103L, 104L, 105L };
-    index.add(vectors, dim, ids);
+    // Add vectors with stable external IDs
+    float[] vectors = new float[] { /* 5 x 384 flat floats */ };
+    index.add(vectors, 384, new long[]{ 101L, 102L, 103L, 104L, 105L });
 
-    // Warm native search caches (optional, avoids cold-first-query latency)
+    // Warm search caches — recommended after add() or load()
     index.prepare();
 
-    // 3. Search Top-K nearest neighbors (reads are lock-free / non-synchronized)
     float[] query = new float[] { /* 384-d query vector */ };
-    int k = 3;
-    float[] outScores = new float[k]; // pre-allocated
-    long[] outIds = new long[k];      // pre-allocated
-    
-    int resultCount = index.search(query, k, outScores, outIds);
-    for (int i = 0; i < resultCount; i++) {
-        System.out.println("Rank " + (i + 1) + ": ID=" + outIds[i] + ", Score=" + outScores[i]);
+
+    // Option A: SearchResult API — convenient, allocates arrays internally
+    SearchResult result = index.search(query, 3);
+    if (!result.isEmpty()) {
+        for (int i = 0; i < result.count; i++)
+            Log.d("TurboVec", "rank=" + i + " id=" + result.ids[i] + " score=" + result.scores[i]);
     }
+    Log.d("TurboVec", result.toDebugString(5));
+    // -> SearchResult{count=3, top=[(id=102, score=0.9821), (id=101, score=0.9743), ...]}
 
-    // 4. Delete vectors by stable ID (writes are thread-safe / synchronized)
-    boolean removed = index.remove(103L);
-    int batchRemoved = index.removeAll(new long[]{ 104L, 105L });
+    // Option B: Output-parameter API — zero-allocation, reuse buffers in hot paths
+    float[] outScores = new float[3];
+    long[]  outIds    = new long[3];
+    int n = index.search(query, 3, outScores, outIds);
 
-    // 5. Persist changes to disk (writes are thread-safe / synchronized)
-    index.save(); // saves to the constructor-provided path
-} catch (IOException e) {
-    e.printStackTrace();
-}
+    // Delete and persist
+    index.remove(103L);
+    index.removeAll(new long[]{ 104L, 105L });
+    index.save();
+} catch (IOException e) { e.printStackTrace(); }
+```
+
+### Lifecycle: Load → Prepare → Search
+
+When loading a saved index, **always call `prepare()` before searching**:
+
+```java
+// Correct
+TurboVecIndex index = TurboVecIndex.load(path);
+index.prepare();   // warms rotation matrix, centroids, SIMD-blocked layout
+SearchResult result = index.search(query, k);
+
+// Wrong — may return zero scores/ids when loaded from file without prepare()
+TurboVecIndex index = TurboVecIndex.load(path);
+SearchResult result = index.search(query, k);
+```
+
+Verify a loaded index before searching:
+
+```java
+Log.d("TurboVec", "dim=" + index.dim() + " size=" + index.size());
+// dim > 0 and size > 0 means the index loaded correctly with vectors
 ```
 
 ### Complete Class Reference
 
+#### `SearchResult`
+
+Immutable result object returned by `search(float[], int)`.
+
+| Field / Method | Type | Description |
+|---|---|---|
+| `scores` | `float[]` | Similarity scores, highest first (row-major for batch queries) |
+| `ids` | `long[]` | Stable external IDs matching each score entry |
+| `count` | `int` | Number of results filled (`<= queryCount * k`) |
+| `isEmpty()` | `boolean` | True when count == 0 |
+| `toDebugString(maxRows)` | `String` | Human-readable summary for logging |
+
 #### Constructors & Loaders
 - `public TurboVecIndex(int dim, int bitWidth, String filePath) throws IOException`  
-  Constructs a new index. If the file at `filePath` exists, it automatically loads it instead of creating a fresh one.
+  Creates or auto-loads a persisted index. If the file exists, loads it; otherwise creates a fresh one.
 - `public static TurboVecIndex create(int dim, int bitWidth)`  
-  Creates a new empty in-memory index without a default file path.
+  Creates a new empty in-memory index with no default file path.
 - `public static TurboVecIndex load(String filePath) throws IOException`  
-  Loads an existing index file from disk.
+  Loads an existing `.tvim` file. **Call `prepare()` before searching.**
 
 #### Mutation (Synchronized)
 - `public synchronized void add(float[] vectors, int dim, long[] ids)`  
@@ -170,24 +211,23 @@ try (TurboVecIndex index = new TurboVecIndex(dim, bitWidth, indexPath)) {
 - `public synchronized boolean remove(long id)`  
   Removes the vector with the given stable ID. Returns `true` if found and removed.
 - `public synchronized int removeAll(long[] ids)`  
-  Removes multiple vectors. Returns the count of successfully removed elements.
+  Batch-removes IDs; returns count actually removed.
 - `public synchronized void save() throws IOException`  
-  Saves the index to the file path supplied at construction.
+  Saves to the constructor-provided path.
 - `public synchronized void save(String filePath) throws IOException`  
-  Saves the index to a new file path.
+  Saves to a specified path.
 - `public synchronized void prepare()`  
-  Pre-builds the internal search structures (blocked layout, centroid codebook, rotation matrices) to avoid query latency on first search.
+  Pre-builds search structures (blocked layout, centroid codebook, rotation matrix). **Recommended after every `add()` batch or `load()`.**
 - `public synchronized void close()`  
-  Frees native heap memory immediately (also handled by try-with-resources).
+  Frees native memory. Safe with try-with-resources.
 
 #### Search & Query (Lock-Free)
+- `public SearchResult search(float[] queries, int k)`  
+  Returns a `SearchResult` with `scores`, `ids`, and `count`. Output arrays are allocated internally.
 - `public int search(float[] queries, int k, float[] scores, long[] ids)`  
-  Searches for the nearest neighbors. Fills `scores` and `ids` arrays (which must be pre-allocated to size `queryCount * k`) and returns the number of filled results.
-- `public boolean contains(long id)`  
-  Checks if the stable ID exists in the index.
-- `public int size()`  
-  Returns the number of vectors in the index.
-- `public int dim()`  
-  Returns the vector dimensionality.
-- `public int bitWidth()`  
-  Returns the storage bit width (2, 3, 4, or 8).
+  Zero-allocation variant — writes into caller-supplied arrays, returns filled count. Use in hot paths to avoid GC pressure.
+- `public boolean contains(long id)` — true if ID is present in the index.
+- `public int size()` — number of indexed vectors.
+- `public int dim()` — vector dimensionality (0 if index is uninitialized).
+- `public int bitWidth()` — storage bit width (2, 3, 4, or 8).
+- `public boolean isClosed()` — true after `close()`.

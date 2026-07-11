@@ -203,6 +203,9 @@ public final class MainActivity extends AppCompatActivity {
 
                 long t0 = System.currentTimeMillis();
                 index.add(vectors, dim, TEST_IDS);
+                // prepare() commits the rotation matrix, centroids, and
+                // SIMD-blocked layout; without it search() returns zeros.
+                index.prepare();
                 long ms = System.currentTimeMillis() - t0;
 
                 logSafe("[Insert] ✓ Inserted 5 vectors in " + ms + " ms  · index size now: " + index.size());

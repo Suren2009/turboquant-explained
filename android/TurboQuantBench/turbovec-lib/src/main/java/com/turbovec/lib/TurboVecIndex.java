@@ -270,6 +270,43 @@ public final class TurboVecIndex implements AutoCloseable {
     }
 
     /**
+     * Searches for the top-{@code k} nearest vectors and returns results as a
+     * {@link SearchResult} object.
+     *
+     * <p>This is a convenience overload that allocates the output arrays internally.
+     * For hot paths where you want to reuse pre-allocated buffers, use
+     * {@link #search(float[], int, float[], long[])} instead.</p>
+     *
+     * @param queries flat float array of {@code queryCount * dim} values (single or batch)
+     * @param k       maximum results per query
+     * @return a {@link SearchResult} containing {@code scores}, {@code ids}, and {@code count};
+     *         never {@code null} — returns an empty result when the index is empty or {@code k == 0}
+     * @throws IllegalArgumentException if queries is null or k is negative
+     * @throws IllegalStateException    if the index has been closed
+     */
+    public SearchResult search(float[] queries, int k) {
+        long h = handle;
+        if (h == 0L) throw new IllegalStateException("TurboVecIndex is closed");
+        if (queries == null) throw new IllegalArgumentException("queries must not be null");
+        if (k < 0)  throw new IllegalArgumentException("k must be non-negative");
+
+        int currentDim = nativeIdMapDim(h);
+        if (currentDim > 0 && queries.length % currentDim != 0) {
+            throw new IllegalArgumentException(
+                    "queries.length must be a multiple of index dim (" + currentDim + ")");
+        }
+        int nq = currentDim > 0 ? queries.length / currentDim : 0;
+        if (nq == 0 || k == 0) {
+            return new SearchResult(new float[0], new long[0], 0);
+        }
+
+        // Delegate entirely to native: it allocates float[], long[], and the
+        // SearchResult object itself via JNI — no Java-side allocation here.
+        SearchResult result = nativeIdMapSearchResult(h, queries, k);
+        return result != null ? result : new SearchResult(new float[0], new long[0], 0);
+    }
+
+    /**
      * Returns {@code true} if the index currently contains a vector with this ID.
      */
     public boolean contains(long id) {
@@ -334,17 +371,18 @@ public final class TurboVecIndex implements AutoCloseable {
 
     // ─── Native declarations ──────────────────────────────────────────────────────
 
-    private static native long    nativeIdMapNew(int dim, int bitWidth);
-    private static native long    nativeIdMapLoad(String path) throws IOException;
-    private static native void    nativeIdMapFree(long handle);
-    private static native void    nativeIdMapAdd(long handle, float[] vectors, int dim, long[] ids);
-    private static native int     nativeIdMapSearch(long handle, float[] queries, int k,
-                                                    float[] outScores, long[] outIds);
-    private static native boolean nativeIdMapRemove(long handle, long id);
-    private static native void    nativeIdMapWrite(long handle, String path) throws IOException;
-    private static native void    nativeIdMapPrepare(long handle);
-    private static native int     nativeIdMapSize(long handle);
-    private static native int     nativeIdMapDim(long handle);
-    private static native int     nativeIdMapBitWidth(long handle);
-    private static native boolean nativeIdMapContains(long handle, long id);
+    private static native long        nativeIdMapNew(int dim, int bitWidth);
+    private static native long        nativeIdMapLoad(String path) throws IOException;
+    private static native void        nativeIdMapFree(long handle);
+    private static native void        nativeIdMapAdd(long handle, float[] vectors, int dim, long[] ids);
+    private static native int         nativeIdMapSearch(long handle, float[] queries, int k,
+                                                        float[] outScores, long[] outIds);
+    private static native SearchResult nativeIdMapSearchResult(long handle, float[] queries, int k);
+    private static native boolean     nativeIdMapRemove(long handle, long id);
+    private static native void        nativeIdMapWrite(long handle, String path) throws IOException;
+    private static native void        nativeIdMapPrepare(long handle);
+    private static native int         nativeIdMapSize(long handle);
+    private static native int         nativeIdMapDim(long handle);
+    private static native int         nativeIdMapBitWidth(long handle);
+    private static native boolean     nativeIdMapContains(long handle, long id);
 }

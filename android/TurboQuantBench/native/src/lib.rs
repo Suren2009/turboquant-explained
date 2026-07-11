@@ -617,8 +617,8 @@ fn human_count(n: usize) -> String {
 
 // ─── IdMapIndex JNI (com.turbovec.lib.TurboVecIndex) ─────────────────────────
 
-use jni::objects::{JFloatArray, JLongArray};
-use jni::sys::{jboolean, jint, jlong};
+use jni::objects::{JFloatArray, JLongArray, JObject, JValue};
+use jni::sys::{jboolean, jint, jlong, jobject};
 use turbovec::IdMapIndex;
 
 unsafe fn id_map_ref<'a>(handle: jlong) -> Result<&'a IdMapIndex, String> {
@@ -801,6 +801,102 @@ pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearch(
         }
     }
     count
+}
+
+/// Creates and returns a `com.turbovec.lib.SearchResult` Java object from native.
+///
+/// All allocation (float[], long[], and the SearchResult itself) is done inside
+/// native via JNI — the Java caller receives a fully-populated object.
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearchResult(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    queries: JFloatArray<'_>,
+    k: jint,
+) -> jobject {
+    let index = match unsafe { id_map_ref(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return std::ptr::null_mut();
+        }
+    };
+    let queries_vec = match read_float_array(&mut env, &queries) {
+        Ok(v) => v,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalArgumentException", &e);
+            return std::ptr::null_mut();
+        }
+    };
+    if k < 0 {
+        throw_ex(&mut env, "java/lang/IllegalArgumentException", "k must be non-negative");
+        return std::ptr::null_mut();
+    }
+
+    let (scores, ids) = index.search(&queries_vec, k as usize);
+    let count = scores.len() as jint;
+
+    // ── Build Java float[] scores ───────────────────────────────────────────
+    let j_scores = match env.new_float_array(count) {
+        Ok(a) => a,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/RuntimeException", &e.to_string());
+            return std::ptr::null_mut();
+        }
+    };
+    if count > 0 {
+        if let Err(e) = env.set_float_array_region(&j_scores, 0, &scores) {
+            throw_ex(&mut env, "java/lang/RuntimeException", &e.to_string());
+            return std::ptr::null_mut();
+        }
+    }
+
+    // ── Build Java long[] ids ───────────────────────────────────────────────
+    let j_ids = match env.new_long_array(count) {
+        Ok(a) => a,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/RuntimeException", &e.to_string());
+            return std::ptr::null_mut();
+        }
+    };
+    if count > 0 {
+        let ids_i64: Vec<i64> = ids.into_iter().map(|id| id as i64).collect();
+        if let Err(e) = env.set_long_array_region(&j_ids, 0, &ids_i64) {
+            throw_ex(&mut env, "java/lang/RuntimeException", &e.to_string());
+            return std::ptr::null_mut();
+        }
+    }
+
+    // ── Find SearchResult class and call constructor (float[], long[], int) ─
+    let sr_class = match env.find_class("com/turbovec/lib/SearchResult") {
+        Ok(c) => c,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/RuntimeException", &e.to_string());
+            return std::ptr::null_mut();
+        }
+    };
+
+    // JNI descriptor for SearchResult(float[], long[], int): "([F[JI)V"
+    let j_scores_obj: &JObject<'_> = j_scores.as_ref();
+    let j_ids_obj:    &JObject<'_> = j_ids.as_ref();
+    let result = match env.new_object(
+        &sr_class,
+        "([F[JI)V",
+        &[
+            JValue::Object(j_scores_obj),
+            JValue::Object(j_ids_obj),
+            JValue::Int(count),
+        ],
+    ) {
+        Ok(obj) => obj,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/RuntimeException", &e.to_string());
+            return std::ptr::null_mut();
+        }
+    };
+
+    result.into_raw()
 }
 
 #[no_mangle]
