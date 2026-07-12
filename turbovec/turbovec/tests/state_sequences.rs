@@ -274,3 +274,90 @@ fn prepare_then_swap_remove_invalidates_cache() {
     let res = idx.search(&data[dim..2 * dim], 1);
     assert_ne!(res.indices[0] as usize, 1, "deleted vector should not be retrievable after prepare+swap_remove");
 }
+
+#[test]
+fn drop_packed_codes_frees_memory_and_guards_mutation() {
+    let dim = 128;
+    let mut idx = TurboQuantIndex::new(dim, 4).unwrap();
+    let data = unit_vectors(5, dim, 0x5010);
+    idx.add(&data);
+    idx.prepare();
+
+    // Verify search works before dropping
+    let res_before = idx.search(&data[0..dim], 1);
+    assert_eq!(res_before.indices[0] as usize, 0);
+
+    // Drop packed codes
+    idx.drop_packed_codes();
+
+    // 1. Verify search still works identically
+    let res_after = idx.search(&data[0..dim], 1);
+    assert_eq!(res_after.indices[0] as usize, 0);
+
+    // 2. Verify mutating / writing operations panic or fail
+    let add_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut idx = idx; // take ownership for move
+        idx.add(&data[0..dim]);
+    }));
+    assert!(add_res.is_err(), "add() must panic after drop_packed_codes()");
+
+    let swap_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut idx = TurboQuantIndex::new(dim, 4).unwrap();
+        idx.add(&data);
+        idx.prepare();
+        idx.drop_packed_codes();
+        idx.swap_remove(0);
+    }));
+    assert!(swap_res.is_err(), "swap_remove() must panic after drop_packed_codes()");
+
+    let tmp = std::env::temp_dir().join(format!(
+        "turbovec_drop_packed_guard_{}.tv",
+        std::process::id()
+    ));
+    let mut idx_to_write = TurboQuantIndex::new(dim, 4).unwrap();
+    idx_to_write.add(&data);
+    idx_to_write.prepare();
+    idx_to_write.drop_packed_codes();
+    assert!(idx_to_write.write(&tmp).is_err(), "write() must return error after drop_packed_codes()");
+}
+
+#[test]
+fn id_map_drop_packed_codes_reclaims_memory_and_guards_mutation() {
+    let dim = 128;
+    let mut idx = IdMapIndex::new(dim, 4).unwrap();
+    let data = unit_vectors(5, dim, 0x5011);
+    idx.add_with_ids(&data, &[10, 20, 30, 40, 50]).unwrap();
+    idx.prepare();
+
+    // Verify search works before dropping
+    let (_, ids_before) = idx.search(&data[0..dim], 1);
+    assert_eq!(ids_before[0], 10);
+
+    // Drop packed codes
+    idx.drop_packed_codes();
+
+    // Verify search still works
+    let (_, ids_after) = idx.search(&data[0..dim], 1);
+    assert_eq!(ids_after[0], 10);
+
+    // Verify contains still works
+    assert!(idx.contains(10));
+    assert!(!idx.contains(999));
+
+    // Verify write / mutating operations panic or fail
+    let add_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut idx = idx;
+        idx.add_with_ids(&data[0..dim], &[60]).unwrap();
+    }));
+    assert!(add_res.is_err(), "IdMapIndex::add_with_ids must panic after drop_packed_codes()");
+
+    let remove_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut idx = IdMapIndex::new(dim, 4).unwrap();
+        idx.add_with_ids(&data, &[10, 20, 30, 40, 50]).unwrap();
+        idx.prepare();
+        idx.drop_packed_codes();
+        idx.remove(10);
+    }));
+    assert!(remove_res.is_err(), "IdMapIndex::remove must panic after drop_packed_codes()");
+}
+

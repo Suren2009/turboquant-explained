@@ -211,6 +211,25 @@ public final class TurboVecIndex implements AutoCloseable {
     }
 
     /**
+     * Frees the raw packed codes from native memory, releasing ≈ 19 MB for a
+     * 50 K × 768-dim 4-bit index.
+     *
+     * <p>Call this once after {@link #prepare()} when you do not intend to call
+     * {@link #add}, {@link #remove}, or {@link #save} again. The SIMD-blocked
+     * layout used by {@link #search} is fully built at this point and search
+     * latency is <em>completely unaffected</em>.</p>
+     *
+     * <p><b>After this call</b>, {@link #add}, {@link #remove}, {@link #removeAll},
+     * and {@link #save} will throw {@link IllegalStateException}.</p>
+     *
+     * @throws IllegalStateException if the index has been closed
+     */
+    public synchronized void dropPackedCodes() {
+        ensureOpen();
+        nativeIdMapDropPackedCodes(handle);
+    }
+
+    /**
      * Releases native memory. After this call all methods throw {@link IllegalStateException}.
      * Safe to call multiple times.
      */
@@ -387,6 +406,7 @@ public final class TurboVecIndex implements AutoCloseable {
     private static native boolean     nativeIdMapRemove(long handle, long id);
     private static native void        nativeIdMapWrite(long handle, String path) throws IOException;
     private static native void        nativeIdMapPrepare(long handle);
+    private static native void        nativeIdMapDropPackedCodes(long handle);
     private static native int         nativeIdMapSize(long handle);
     private static native int         nativeIdMapDim(long handle);
     private static native int         nativeIdMapBitWidth(long handle);

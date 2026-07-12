@@ -138,6 +138,10 @@ try (TurboVecIndex index = new TurboVecIndex(384, 4, indexPath)) {
     // Warm search caches — recommended after add() or load()
     index.prepare();
 
+    // Option: Free the raw packed codes to drop RAM usage by ~19MB (for 50K vectors)
+    // without affecting search latency. Call after prepare().
+    index.dropPackedCodes();
+
     float[] query = new float[] { /* 384-d query vector */ };
 
     // Option A: SearchResult API — convenient, allocates arrays internally
@@ -184,6 +188,19 @@ TurboVecIndex index = TurboVecIndex.load(path);
 SearchResult result = index.search(query, k);
 ```
 
+### Memory Optimization: Discarding Raw Codes
+
+If you only need to perform searches and do not plan to mutate the index (`add`/`remove`) or write it to disk (`save`), you can free the raw database codes to save RAM:
+
+```java
+TurboVecIndex index = TurboVecIndex.load(path);
+index.prepare();          // warms and builds repacked search layouts
+index.dropPackedCodes();  // drops raw codes, saving ~19 MB for 50K vectors
+
+// Search works normally with minimized RAM footprint:
+SearchResult result = index.search(query, k);
+```
+
 Verify a loaded index before searching:
 
 ```java
@@ -226,6 +243,8 @@ Immutable result object returned by `search(float[], int)`.
   Saves to a specified path.
 - `public synchronized void prepare()`  
   Pre-builds search structures (blocked layout, centroid codebook, rotation matrix). **Recommended after every `add()` batch or `load()`.**
+- `public synchronized void dropPackedCodes()`  
+  Frees raw database codes from memory to optimize RAM usage. Call after `prepare()`. **After this call, write and mutate methods throw `IllegalStateException`.**
 - `public synchronized void close()`  
   Frees native memory. Safe with try-with-resources.
 

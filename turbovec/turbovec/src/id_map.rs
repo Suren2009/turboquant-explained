@@ -271,6 +271,19 @@ impl IdMapIndex {
         self.inner.prepare();
     }
 
+    /// Free the raw packed codes to reclaim memory after [`Self::prepare`].
+    ///
+    /// Delegates to [`TurboQuantIndex::drop_packed_codes`]. For 50 K vectors
+    /// at 768-dim 4-bit this releases ≈ 19 MB of RSS with zero effect on
+    /// search latency.
+    ///
+    /// After this call, [`Self::add`], [`Self::remove`], and [`Self::write`]
+    /// will panic or return an error. [`Self::search`] and [`Self::contains`]
+    /// remain fully functional.
+    pub fn drop_packed_codes(&mut self) {
+        self.inner.drop_packed_codes();
+    }
+
     /// Serialize to a `.tvim` file — the inner quantized index plus the
     /// id-map side-tables. Round-trips exactly through [`Self::load`].
     pub fn write(&self, path: impl AsRef<Path>) -> std::io::Result<()> {

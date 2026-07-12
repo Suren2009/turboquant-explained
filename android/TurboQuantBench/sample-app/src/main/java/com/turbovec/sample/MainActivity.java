@@ -559,6 +559,10 @@ public final class MainActivity extends AppCompatActivity {
                 long tPrep = System.currentTimeMillis() - tPrepStart;
                 logSafe("[Bulk Search] Prepared search caches in " + tPrep + " ms.");
 
+                // Free raw packed codes to drop RAM footprint (~19 MB for 50K vectors) during search
+                index.dropPackedCodes();
+                logSafe("[Bulk Search] Reclaimed raw packed codes RAM.");
+
                 File downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
                 File file = new File(downloadDir, "query_embeddings_dump.txt");
                 if (!file.exists()) {

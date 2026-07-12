@@ -398,6 +398,9 @@ fn bench_quant(
     let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
     let rom = path.metadata().map(|m| m.len()).unwrap_or(0);
 
+    // Reclaim raw packed codes RAM (~19 MB) before running the benchmark search queries
+    index.drop_packed_codes();
+
     let self_start = Instant::now();
     let self_results = index.search(self_queries, K);
     let self_ms = self_start.elapsed().as_secs_f64() * 1000.0;
@@ -1040,6 +1043,23 @@ pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapPrepare(
     };
     index.prepare();
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapDropPackedCodes(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    let index = match unsafe { id_map_mut(handle) } {
+        Ok(idx) => idx,
+        Err(e) => {
+            throw_ex(&mut env, "java/lang/IllegalStateException", &e);
+            return;
+        }
+    };
+    index.drop_packed_codes();
+}
+
 
 #[no_mangle]
 pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSize(

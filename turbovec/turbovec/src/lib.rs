@@ -133,6 +133,12 @@ pub struct TurboQuantIndex {
     tqplus_shift: Vec<f32>,
     tqplus_scale: Vec<f32>,
 
+    /// Set by [`Self::drop_packed_codes`]. Once `true`, `packed_codes`
+    /// is intentionally empty even though `n_vectors > 0`. Guards
+    /// `add`, `swap_remove`, and `write` from silently producing
+    /// corrupt state.
+    packed_codes_dropped: bool,
+
     // Thread-safe lazy caches. These are initialised from `&self` via
     // `OnceLock::get_or_init`, which allows `search` to take `&self`
     // and run concurrently from multiple threads without external
@@ -193,6 +199,7 @@ impl TurboQuantIndex {
             scales: Vec::new(),
             tqplus_shift: Vec::new(),
             tqplus_scale: Vec::new(),
+            packed_codes_dropped: false,
             rotation: OnceLock::new(),
             boundaries: OnceLock::new(),
             centroids: OnceLock::new(),
@@ -218,6 +225,7 @@ impl TurboQuantIndex {
             scales: Vec::new(),
             tqplus_shift: Vec::new(),
             tqplus_scale: Vec::new(),
+            packed_codes_dropped: false,
             rotation: OnceLock::new(),
             boundaries: OnceLock::new(),
             centroids: OnceLock::new(),
@@ -241,6 +249,9 @@ impl TurboQuantIndex {
     ///   prefer [`Self::add_2d`], which returns a typed
     ///   [`AddError::InvalidInputValue`] instead.
     pub fn add(&mut self, vectors: &[f32]) {
+        if self.packed_codes_dropped {
+            panic!("TurboQuantIndex: cannot call add() after drop_packed_codes()");
+        }
         let dim = self.dim.expect(
             "TurboQuantIndex dim is not set; use add_2d(vectors, dim) on the \
              first add or construct via TurboQuantIndex::new(dim, bit_width)",
@@ -538,6 +549,13 @@ impl TurboQuantIndex {
     }
 
     pub fn write(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        if self.packed_codes_dropped {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "TurboQuantIndex: cannot call write() after drop_packed_codes() — \
+                 packed codes have been freed",
+            ));
+        }
         // Sentinel: dim=0 in the file header means "lazy index, dim never
         // committed". The loader interprets dim=0 + n_vectors=0 as a
         // freshly-constructed lazy state. dim=0 is otherwise meaningless
@@ -666,6 +684,7 @@ impl TurboQuantIndex {
             scales,
             tqplus_shift,
             tqplus_scale,
+            packed_codes_dropped: false,
             rotation: OnceLock::new(),
             boundaries: OnceLock::new(),
             centroids: OnceLock::new(),
@@ -674,7 +693,30 @@ impl TurboQuantIndex {
     }
 
     pub(crate) fn packed_codes(&self) -> &[u8] {
+        if self.packed_codes_dropped {
+            panic!("TurboQuantIndex: packed_codes accessed after drop_packed_codes()");
+        }
         &self.packed_codes
+    }
+
+    /// Free the raw packed codes to release memory after [`Self::prepare`].
+    ///
+    /// The SIMD-blocked layout (`blocked` cache) is already built and is the
+    /// only thing that [`Self::search`] needs, so **search latency is
+    /// completely unaffected**.
+    ///
+    /// For 50 K vectors at 768-dim 4-bit this saves ≈ 19 MB of RSS.
+    ///
+    /// # Panics after this call
+    ///
+    /// Calling [`Self::add`], [`Self::swap_remove`], or [`Self::write`]
+    /// after `drop_packed_codes` panics (or returns an error for `write`).
+    /// [`Self::search`], [`Self::prepare`], [`Self::len`], [`Self::dim`],
+    /// [`Self::bit_width`], and [`Self::is_empty`] remain fully functional.
+    pub fn drop_packed_codes(&mut self) {
+        self.packed_codes = Vec::new();
+        self.packed_codes.shrink_to_fit();
+        self.packed_codes_dropped = true;
     }
 
     pub(crate) fn scales(&self) -> &[f32] {
@@ -701,6 +743,9 @@ impl TurboQuantIndex {
     /// the call); equals `idx` when `idx` was already the last element.
     /// Panics if `idx >= n_vectors`.
     pub fn swap_remove(&mut self, idx: usize) -> usize {
+        if self.packed_codes_dropped {
+            panic!("TurboQuantIndex: cannot call swap_remove() after drop_packed_codes()");
+        }
         assert!(
             idx < self.n_vectors,
             "index {idx} out of bounds (n_vectors = {})",
