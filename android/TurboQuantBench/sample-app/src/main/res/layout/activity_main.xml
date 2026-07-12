@@ -142,6 +142,35 @@
                 </RadioGroup>
             </LinearLayout>
 
+            <!-- Max Threads row -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:layout_marginBottom="10dp">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Max Threads"
+                    android:textColor="#C8CCEE"
+                    android:textSize="13sp" />
+
+                <EditText
+                    android:id="@+id/et_threads"
+                    android:layout_width="100dp"
+                    android:layout_height="wrap_content"
+                    android:text="8"
+                    android:inputType="number"
+                    android:textColor="#FFFFFF"
+                    android:backgroundTint="#2A2E4A"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:textSize="14sp" />
+            </LinearLayout>
+
             <!-- File path row -->
             <TextView
                 android:layout_width="wrap_content"
@@ -268,6 +297,41 @@
                 android:textStyle="bold"
                 android:textColor="#FFFFFF"
                 android:backgroundTint="#5C4A1E" />
+        </LinearLayout>
+
+        <!-- ═══ Action Buttons Row 4 (Bulk Operations) ═══ -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="14dp"
+            android:weightSum="2">
+
+            <Button
+                android:id="@+id/btn_bulk_index"
+                android:layout_width="0dp"
+                android:layout_height="52dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:text="Index 50k (File)"
+                android:textAllCaps="false"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:textColor="#FFFFFF"
+                android:backgroundTint="#F28B0A" />
+
+            <Button
+                android:id="@+id/btn_bulk_search"
+                android:layout_width="0dp"
+                android:layout_height="52dp"
+                android:layout_weight="1"
+                android:layout_marginStart="6dp"
+                android:text="Search 1k (File)"
+                android:textAllCaps="false"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:textColor="#FFFFFF"
+                android:backgroundTint="#1D8E9E" />
         </LinearLayout>
 
         <!-- ═══ Search Results Card ═══ -->

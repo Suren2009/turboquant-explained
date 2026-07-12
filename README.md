@@ -141,6 +141,7 @@ try (TurboVecIndex index = new TurboVecIndex(384, 4, indexPath)) {
     float[] query = new float[] { /* 384-d query vector */ };
 
     // Option A: SearchResult API — convenient, allocates arrays internally
+    // Uses Rayon default threads (0 = all available cores)
     SearchResult result = index.search(query, 3);
     if (!result.isEmpty()) {
         for (int i = 0; i < result.count; i++)
@@ -149,10 +150,17 @@ try (TurboVecIndex index = new TurboVecIndex(384, 4, indexPath)) {
     Log.d("TurboVec", result.toDebugString(5));
     // -> SearchResult{count=3, top=[(id=102, score=0.9821), (id=101, score=0.9743), ...]}
 
+    // Option A with explicit thread limit (e.g. 4 threads)
+    SearchResult result4t = index.search(query, 3, 4);
+
     // Option B: Output-parameter API — zero-allocation, reuse buffers in hot paths
+    // Uses Rayon default threads (0 = all available cores)
     float[] outScores = new float[3];
     long[]  outIds    = new long[3];
     int n = index.search(query, 3, outScores, outIds);
+
+    // Option B with explicit thread limit (e.g. 4 threads)
+    int n4t = index.search(query, 3, outScores, outIds, 4);
 
     // Delete and persist
     index.remove(103L);
@@ -222,10 +230,32 @@ Immutable result object returned by `search(float[], int)`.
   Frees native memory. Safe with try-with-resources.
 
 #### Search & Query (Lock-Free)
-- `public SearchResult search(float[] queries, int k)`  
-  Returns a `SearchResult` with `scores`, `ids`, and `count`. Output arrays are allocated internally.
-- `public int search(float[] queries, int k, float[] scores, long[] ids)`  
-  Zero-allocation variant — writes into caller-supplied arrays, returns filled count. Use in hot paths to avoid GC pressure.
+
+All search methods accept an optional `maxThreads` parameter that controls the Rayon thread pool size for that specific call. Pass `0` (or omit it) to use the system default (all available cores).
+
+| Signature | Description |
+|---|---|
+| `search(float[] queries, int k)` | Allocates result arrays internally; uses all available cores. |
+| `search(float[] queries, int k, int maxThreads)` | Allocates result arrays internally; uses `maxThreads` cores. |
+| `search(float[] queries, int k, float[] scores, long[] ids)` | Zero-allocation; writes into caller-supplied buffers; uses all available cores. |
+| `search(float[] queries, int k, float[] scores, long[] ids, int maxThreads)` | Zero-allocation; writes into caller-supplied buffers; uses `maxThreads` cores. |
+
+**`maxThreads` rules:**
+- `0` — use the Rayon global thread pool (all available cores, Rayon default).
+- `1` — single-threaded; lowest latency for single-query calls.
+- `N > 1` — uses a dedicated N-thread Rayon pool (cached and reused per thread count).
+
+```java
+// Single query: use 1 thread for minimum latency
+SearchResult r = index.search(query, 10, 1);
+
+// Batch of 1000 queries: use all cores
+int n = index.search(batchQueries, 10, outScores, outIds, 0);
+
+// Batch with explicit 4-thread cap (e.g., leave headroom for other work)
+int n = index.search(batchQueries, 10, outScores, outIds, 4);
+```
+
 - `public boolean contains(long id)` — true if ID is present in the index.
 - `public int size()` — number of indexed vectors.
 - `public int dim()` — vector dimensionality (0 if index is uninitialized).

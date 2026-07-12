@@ -61,4 +61,11 @@ tasks.register("cargoBuildArm64", Exec) {
     }
 }
 
-preBuild.dependsOn("cargoBuildArm64")
+// The Android JNI merge task consumes the .so produced above. Declare the
+// relationship explicitly so Gradle can build a fresh native library before
+// packaging either debug or release artifacts.
+tasks.configureEach { task ->
+    if (task.name.startsWith("merge") && task.name.endsWith("JniLibFolders")) {
+        task.dependsOn(tasks.named("cargoBuildArm64"))
+    }
+}

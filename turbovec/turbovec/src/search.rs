@@ -13,6 +13,32 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rayon::prelude::*;
 use crate::{BLOCK, FLUSH_EVERY};
 
+#[cfg(target_os = "android")]
+#[link(name = "log")]
+extern "C" {
+    pub fn __android_log_write(
+        prio: std::os::raw::c_int,
+        tag: *const std::os::raw::c_char,
+        text: *const std::os::raw::c_char,
+    ) -> std::os::raw::c_int;
+}
+
+pub fn android_log(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+        let tag = CString::new("TurboVecSearch").unwrap();
+        let message = CString::new(msg).unwrap();
+        let _ = unsafe {
+            __android_log_write(4, tag.as_ptr(), message.as_ptr())
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        eprintln!("{msg}");
+    }
+}
+
 /// Cumulative count of 32-vector blocks short-circuited by the mask
 /// early-exit path. Incremented atomically by [`block_has_allowed`]
 /// and [`block_pair_has_allowed`] whenever a block (or pair) is skipped
@@ -1206,86 +1232,98 @@ fn build_query_neon_lut_from_slice(
     let n_subs = n_byte_groups * 2; // lo + hi nibble sub-table per byte group
 
     let mut uint8_luts = vec![0u8; n_byte_groups * 32];
-    let mut float_vals = vec![0.0f32; n_byte_groups * 32];
     let mut mins = vec![0.0f32; n_subs];
     let mut max_span = 0.0f32;
-    let mut sum_spans = 0.0f32;
     let mut bias = 0.0f32;
 
-    for g in 0..n_byte_groups {
-        let dim_start = g * codes_per_byte;
+    let c_min = centroids[0];
+    let c_max = centroids[centroids.len() - 1];
 
-        // lo nibble sub-table (16 entries)
-        let mut lo_min = f32::MAX;
-        let mut lo_max = f32::MIN;
-        for nibble_val in 0u16..16 {
-            let mut s = 0.0f32;
-            for c in 0..codes_per_nibble {
-                let shift = (codes_per_nibble - 1 - c) * bits;
-                let code = (nibble_val >> shift) & code_mask;
-                s += q_rot_row[dim_start + c] * centroids[code as usize];
-            }
-            float_vals[g * 32 + nibble_val as usize] = s;
-            if s < lo_min { lo_min = s; }
-            if s > lo_max { lo_max = s; }
+    if codes_per_nibble == 1 {
+        for g in 0..n_byte_groups {
+            let dim_start = g * 2;
+            let q_lo = q_rot_row[dim_start];
+            let q_hi = q_rot_row[dim_start + 1];
+
+            let lo_min = if q_lo >= 0.0 { q_lo * c_min } else { q_lo * c_max };
+            let lo_max = if q_lo >= 0.0 { q_lo * c_max } else { q_lo * c_min };
+
+            let hi_min = if q_hi >= 0.0 { q_hi * c_min } else { q_hi * c_max };
+            let hi_max = if q_hi >= 0.0 { q_hi * c_max } else { q_hi * c_min };
+
+            mins[g * 2] = lo_min;
+            mins[g * 2 + 1] = hi_min;
+            bias += lo_min + hi_min;
+
+            let lo_span = lo_max - lo_min;
+            let hi_span = hi_max - hi_min;
+            if lo_span > max_span { max_span = lo_span; }
+            if hi_span > max_span { max_span = hi_span; }
         }
+    } else {
+        // codes_per_nibble == 2 (2-bit case)
+        for g in 0..n_byte_groups {
+            let dim_start = g * 4;
+            let q_lo0 = q_rot_row[dim_start];
+            let q_lo1 = q_rot_row[dim_start + 1];
+            let q_hi0 = q_rot_row[dim_start + 2];
+            let q_hi1 = q_rot_row[dim_start + 3];
 
-        // hi nibble sub-table (16 entries)
-        let mut hi_min = f32::MAX;
-        let mut hi_max = f32::MIN;
-        for nibble_val in 0u16..16 {
-            let mut s = 0.0f32;
-            for c in 0..codes_per_nibble {
-                let shift = (codes_per_nibble - 1 - c) * bits;
-                let code = (nibble_val >> shift) & code_mask;
-                s += q_rot_row[dim_start + codes_per_nibble + c] * centroids[code as usize];
-            }
-            float_vals[g * 32 + 16 + nibble_val as usize] = s;
-            if s < hi_min { hi_min = s; }
-            if s > hi_max { hi_max = s; }
+            let lo_min0 = if q_lo0 >= 0.0 { q_lo0 * c_min } else { q_lo0 * c_max };
+            let lo_max0 = if q_lo0 >= 0.0 { q_lo0 * c_max } else { q_lo0 * c_min };
+            let lo_min1 = if q_lo1 >= 0.0 { q_lo1 * c_min } else { q_lo1 * c_max };
+            let lo_max1 = if q_lo1 >= 0.0 { q_lo1 * c_max } else { q_lo1 * c_min };
+
+            let hi_min0 = if q_hi0 >= 0.0 { q_hi0 * c_min } else { q_hi0 * c_max };
+            let hi_max0 = if q_hi0 >= 0.0 { q_hi0 * c_max } else { q_hi0 * c_min };
+            let hi_min1 = if q_hi1 >= 0.0 { q_hi1 * c_min } else { q_hi1 * c_max };
+            let hi_max1 = if q_hi1 >= 0.0 { q_hi1 * c_max } else { q_hi1 * c_min };
+
+            let lo_min = lo_min0 + lo_min1;
+            let lo_max = lo_max0 + lo_max1;
+            let hi_min = hi_min0 + hi_min1;
+            let hi_max = hi_max0 + hi_max1;
+
+            mins[g * 2] = lo_min;
+            mins[g * 2 + 1] = hi_min;
+            bias += lo_min + hi_min;
+
+            let lo_span = lo_max - lo_min;
+            let hi_span = hi_max - hi_min;
+            if lo_span > max_span { max_span = lo_span; }
+            if hi_span > max_span { max_span = hi_span; }
         }
-
-        mins[g * 2] = lo_min;
-        mins[g * 2 + 1] = hi_min;
-        bias += lo_min + hi_min;
-
-        let lo_span = lo_max - lo_min;
-        let hi_span = hi_max - hi_min;
-        if lo_span > max_span { max_span = lo_span; }
-        if hi_span > max_span { max_span = hi_span; }
-        sum_spans += lo_span + hi_span;
     }
 
-    // Per-query LUT cap. Both kernels now flush their integer accumulators
-    // every `FLUSH_EVERY = 256` byte-groups, so the per-flush sum constraint
-    // is the binding one: `FLUSH_EVERY * max_lut <= 65535` ⇒ max_lut ≤ 255.
-    //
-    // ARM: NEON does `vaddq_u8(lo, hi)` in u8 space first, which caps the
-    // u8 sum at 254 ⇒ max_lut ≤ 127. Use 127.
-    //
-    // x86: AVX2 / AVX-512 accumulate u8 lookups directly into i16 lanes
-    // via FAISS even/odd interleave + SUB-trick. With periodic flush, the
-    // per-half u16 sum is bounded by `FLUSH_EVERY * max_lut`, allowing
-    // max_lut up to ~255. We share 127 with ARM so codes encoded against
-    // an x86-built index round identically to an ARM-built index — keeps
-    // the kernel arches numerically equivalent.
-    let _ = sum_spans; // retained for the FAISS-style data-dependent path; not
-                       // used now that both kernels flush.
     let max_lut: f32 = 127.0;
-
     let scale = if max_span > 1e-10 { max_span / max_lut } else { 1.0 };
     let inv_scale = 1.0 / scale;
 
     for g in 0..n_byte_groups {
+        let dim_start = g * codes_per_byte;
         let lo_min = mins[g * 2];
         let hi_min = mins[g * 2 + 1];
+
+        // lo
         for i in 0..16 {
-            let j_lo = g * 32 + i;
-            let j_hi = g * 32 + 16 + i;
-            uint8_luts[j_lo] =
-                ((float_vals[j_lo] - lo_min) * inv_scale).round().clamp(0.0, max_lut) as u8;
-            uint8_luts[j_hi] =
-                ((float_vals[j_hi] - hi_min) * inv_scale).round().clamp(0.0, max_lut) as u8;
+            let mut s = 0.0f32;
+            for c in 0..codes_per_nibble {
+                let shift = (codes_per_nibble - 1 - c) * bits;
+                let code = (i >> shift) & code_mask;
+                s += q_rot_row[dim_start + c] * centroids[code as usize];
+            }
+            uint8_luts[g * 32 + i as usize] = ((s - lo_min) * inv_scale).round().clamp(0.0, max_lut) as u8;
+        }
+
+        // hi
+        for i in 0..16 {
+            let mut s = 0.0f32;
+            for c in 0..codes_per_nibble {
+                let shift = (codes_per_nibble - 1 - c) * bits;
+                let code = (i >> shift) & code_mask;
+                s += q_rot_row[dim_start + codes_per_nibble + c] * centroids[code as usize];
+            }
+            uint8_luts[g * 32 + 16 + i as usize] = ((s - hi_min) * inv_scale).round().clamp(0.0, max_lut) as u8;
         }
     }
 
@@ -1368,7 +1406,8 @@ fn score_query_into_heap(
     vec_scales: &[f32],
     n_byte_groups: usize,
     n_vectors: usize,
-    n_blocks: usize,
+    start_block: usize,
+    end_block: usize,
     mask: Option<&[u64]>,
     k: usize,
     heap_s: &mut [f32],
@@ -1377,7 +1416,7 @@ fn score_query_into_heap(
     heap_min: &mut f32,
     heap_mi: &mut usize,
 ) {
-    for b in 0..n_blocks {
+    for b in start_block..end_block {
         let base_vec = b * BLOCK;
         if !block_has_allowed(mask, base_vec) {
             continue;
@@ -1459,7 +1498,8 @@ fn score_8bit_query_into_heap(
     vec_scales: &[f32],
     dim: usize,
     n_vectors: usize,
-    n_blocks: usize,
+    start_block: usize,
+    end_block: usize,
     mask: Option<&[u64]>,
     k: usize,
     heap_s: &mut [f32],
@@ -1468,7 +1508,7 @@ fn score_8bit_query_into_heap(
     heap_min: &mut f32,
     heap_mi: &mut usize,
 ) {
-    for b in 0..n_blocks {
+    for b in start_block..end_block {
         let base_vec = b * BLOCK;
         if !block_has_allowed(mask, base_vec) {
             continue;
@@ -1572,7 +1612,8 @@ fn score_8bit_query_into_heap_blocked(
     vec_scales: &[f32],
     dim: usize,
     n_vectors: usize,
-    n_blocks: usize,
+    start_block: usize,
+    end_block: usize,
     mask: Option<&[u64]>,
     k: usize,
     heap_s: &mut [f32],
@@ -1583,7 +1624,7 @@ fn score_8bit_query_into_heap_blocked(
 ) {
     let q_lut = build_8bit_query_lut(q_row, centroids, dim);
 
-    for b in 0..n_blocks {
+    for b in start_block..end_block {
         let base_vec = b * BLOCK;
         if !block_has_allowed(mask, base_vec) {
             continue;
@@ -1593,47 +1634,47 @@ fn score_8bit_query_into_heap_blocked(
         let block_offset = b * dim * BLOCK;
         let mut scores = [bias_corr; BLOCK];
 
-        for d in 0..dim {
-            let codes = &blocked_codes[block_offset + d * BLOCK..block_offset + (d + 1) * BLOCK];
-            let lut = &q_lut[d * 256..(d + 1) * 256];
+        unsafe {
+            let mut codes_ptr = blocked_codes.as_ptr().add(block_offset);
+            let mut lut_ptr = q_lut.as_ptr();
 
-            // The ARM blocked layout stores 32 contiguous byte codes for one
-            // dimension. Unroll the full block so the CPU can keep accumulators
-            // in registers and stream the code bytes linearly. NEON has no f32
-            // gather-by-u8 instruction, so this exact 8-bit path is organized
-            // for cache locality rather than fake vector gathers.
-            scores[0] += lut[codes[0] as usize];
-            scores[1] += lut[codes[1] as usize];
-            scores[2] += lut[codes[2] as usize];
-            scores[3] += lut[codes[3] as usize];
-            scores[4] += lut[codes[4] as usize];
-            scores[5] += lut[codes[5] as usize];
-            scores[6] += lut[codes[6] as usize];
-            scores[7] += lut[codes[7] as usize];
-            scores[8] += lut[codes[8] as usize];
-            scores[9] += lut[codes[9] as usize];
-            scores[10] += lut[codes[10] as usize];
-            scores[11] += lut[codes[11] as usize];
-            scores[12] += lut[codes[12] as usize];
-            scores[13] += lut[codes[13] as usize];
-            scores[14] += lut[codes[14] as usize];
-            scores[15] += lut[codes[15] as usize];
-            scores[16] += lut[codes[16] as usize];
-            scores[17] += lut[codes[17] as usize];
-            scores[18] += lut[codes[18] as usize];
-            scores[19] += lut[codes[19] as usize];
-            scores[20] += lut[codes[20] as usize];
-            scores[21] += lut[codes[21] as usize];
-            scores[22] += lut[codes[22] as usize];
-            scores[23] += lut[codes[23] as usize];
-            scores[24] += lut[codes[24] as usize];
-            scores[25] += lut[codes[25] as usize];
-            scores[26] += lut[codes[26] as usize];
-            scores[27] += lut[codes[27] as usize];
-            scores[28] += lut[codes[28] as usize];
-            scores[29] += lut[codes[29] as usize];
-            scores[30] += lut[codes[30] as usize];
-            scores[31] += lut[codes[31] as usize];
+            for _ in 0..dim {
+                scores[0] += *lut_ptr.add(*codes_ptr.add(0) as usize);
+                scores[1] += *lut_ptr.add(*codes_ptr.add(1) as usize);
+                scores[2] += *lut_ptr.add(*codes_ptr.add(2) as usize);
+                scores[3] += *lut_ptr.add(*codes_ptr.add(3) as usize);
+                scores[4] += *lut_ptr.add(*codes_ptr.add(4) as usize);
+                scores[5] += *lut_ptr.add(*codes_ptr.add(5) as usize);
+                scores[6] += *lut_ptr.add(*codes_ptr.add(6) as usize);
+                scores[7] += *lut_ptr.add(*codes_ptr.add(7) as usize);
+                scores[8] += *lut_ptr.add(*codes_ptr.add(8) as usize);
+                scores[9] += *lut_ptr.add(*codes_ptr.add(9) as usize);
+                scores[10] += *lut_ptr.add(*codes_ptr.add(10) as usize);
+                scores[11] += *lut_ptr.add(*codes_ptr.add(11) as usize);
+                scores[12] += *lut_ptr.add(*codes_ptr.add(12) as usize);
+                scores[13] += *lut_ptr.add(*codes_ptr.add(13) as usize);
+                scores[14] += *lut_ptr.add(*codes_ptr.add(14) as usize);
+                scores[15] += *lut_ptr.add(*codes_ptr.add(15) as usize);
+                scores[16] += *lut_ptr.add(*codes_ptr.add(16) as usize);
+                scores[17] += *lut_ptr.add(*codes_ptr.add(17) as usize);
+                scores[18] += *lut_ptr.add(*codes_ptr.add(18) as usize);
+                scores[19] += *lut_ptr.add(*codes_ptr.add(19) as usize);
+                scores[20] += *lut_ptr.add(*codes_ptr.add(20) as usize);
+                scores[21] += *lut_ptr.add(*codes_ptr.add(21) as usize);
+                scores[22] += *lut_ptr.add(*codes_ptr.add(22) as usize);
+                scores[23] += *lut_ptr.add(*codes_ptr.add(23) as usize);
+                scores[24] += *lut_ptr.add(*codes_ptr.add(24) as usize);
+                scores[25] += *lut_ptr.add(*codes_ptr.add(25) as usize);
+                scores[26] += *lut_ptr.add(*codes_ptr.add(26) as usize);
+                scores[27] += *lut_ptr.add(*codes_ptr.add(27) as usize);
+                scores[28] += *lut_ptr.add(*codes_ptr.add(28) as usize);
+                scores[29] += *lut_ptr.add(*codes_ptr.add(29) as usize);
+                scores[30] += *lut_ptr.add(*codes_ptr.add(30) as usize);
+                scores[31] += *lut_ptr.add(*codes_ptr.add(31) as usize);
+
+                codes_ptr = codes_ptr.add(BLOCK);
+                lut_ptr = lut_ptr.add(256);
+            }
         }
 
         for lane in 0..end_lane {
@@ -1643,7 +1684,7 @@ fn score_8bit_query_into_heap_blocked(
                     continue;
                 }
             }
-            let score = scores[lane] * vec_scales[vi];
+            let score = scores[lane] * unsafe { *vec_scales.get_unchecked(vi) };
             if *heap_sz < k {
                 heap_s[*heap_sz] = score;
                 heap_i[*heap_sz] = vi as u32;
@@ -1674,7 +1715,6 @@ fn score_8bit_query_into_heap_blocked(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn search_8bit_scalar(
     q_for_lut: &[f32],
     bias_corrs: &[f32],
@@ -1688,69 +1728,170 @@ fn search_8bit_scalar(
     k: usize,
     mask: Option<&[u64]>,
 ) -> Vec<(Vec<f32>, Vec<i64>)> {
-    (0..nq)
-        .into_par_iter()
-        .map(|qi| {
-            let mut heap_s = vec![f32::NEG_INFINITY; k];
-            let mut heap_i = vec![0u32; k];
-            let mut heap_sz = 0usize;
-            let mut heap_min = f32::NEG_INFINITY;
-            let mut heap_mi = 0usize;
-            #[cfg(target_arch = "x86_64")]
-            {
-                score_8bit_query_into_heap(
-                    &q_for_lut[qi * dim..(qi + 1) * dim],
-                    bias_corrs[qi],
-                    blocked_codes,
-                    centroids,
-                    vec_scales,
-                    dim,
-                    n_vectors,
-                    n_blocks,
-                    mask,
-                    k,
-                    &mut heap_s,
-                    &mut heap_i,
-                    &mut heap_sz,
-                    &mut heap_min,
-                    &mut heap_mi,
-                );
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                score_8bit_query_into_heap_blocked(
-                    &q_for_lut[qi * dim..(qi + 1) * dim],
-                    bias_corrs[qi],
-                    blocked_codes,
-                    centroids,
-                    vec_scales,
-                    dim,
-                    n_vectors,
-                    n_blocks,
-                    mask,
-                    k,
-                    &mut heap_s,
-                    &mut heap_i,
-                    &mut heap_sz,
-                    &mut heap_min,
-                    &mut heap_mi,
-                );
-            }
-            let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz]
-                .iter()
-                .zip(heap_i[..heap_sz].iter())
-                .map(|(&s, &i)| (s, i))
-                .collect();
-            pairs.sort_unstable_by(|a, b| {
-                b.0.partial_cmp(&a.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            (
-                pairs.iter().map(|p| p.0).collect(),
-                pairs.iter().map(|p| p.1 as i64).collect(),
-            )
-        })
-        .collect()
+    let num_threads = rayon::current_num_threads();
+    android_log(&format!("[search_8bit_scalar] nq={}, n_blocks={}, num_threads={}", nq, n_blocks, num_threads));
+    if nq == 1 && n_blocks >= 128 && num_threads > 1 {
+        // Parallel block-wise search for nq=1 on 8-bit index
+        let chunk_size = (n_blocks + num_threads - 1) / num_threads;
+        let chunk_results: Vec<(Vec<f32>, Vec<i64>)> = (0..num_threads)
+            .into_par_iter()
+            .map(|thread_idx| {
+                let start_block = thread_idx * chunk_size;
+                let end_block = ((thread_idx + 1) * chunk_size).min(n_blocks);
+                if start_block >= end_block {
+                    return (Vec::new(), Vec::new());
+                }
+
+                let mut heap_s = vec![f32::NEG_INFINITY; k];
+                let mut heap_i = vec![0u32; k];
+                let mut heap_sz = 0usize;
+                let mut heap_min = f32::NEG_INFINITY;
+                let mut heap_mi = 0usize;
+
+                #[cfg(target_arch = "x86_64")]
+                {
+                    score_8bit_query_into_heap(
+                        &q_for_lut[0..dim],
+                        bias_corrs[0],
+                        blocked_codes,
+                        centroids,
+                        vec_scales,
+                        dim,
+                        n_vectors,
+                        start_block,
+                        end_block,
+                        mask,
+                        k,
+                        &mut heap_s,
+                        &mut heap_i,
+                        &mut heap_sz,
+                        &mut heap_min,
+                        &mut heap_mi,
+                    );
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    score_8bit_query_into_heap_blocked(
+                        &q_for_lut[0..dim],
+                        bias_corrs[0],
+                        blocked_codes,
+                        centroids,
+                        vec_scales,
+                        dim,
+                        n_vectors,
+                        start_block,
+                        end_block,
+                        mask,
+                        k,
+                        &mut heap_s,
+                        &mut heap_i,
+                        &mut heap_sz,
+                        &mut heap_min,
+                        &mut heap_mi,
+                    );
+                }
+
+                let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz]
+                    .iter()
+                    .zip(heap_i[..heap_sz].iter())
+                    .map(|(&s, &i)| (s, i))
+                    .collect();
+                pairs.sort_unstable_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                (
+                    pairs.iter().map(|p| p.0).collect(),
+                    pairs.iter().map(|p| p.1 as i64).collect(),
+                )
+            })
+            .collect();
+
+        let mut global_s = Vec::with_capacity(num_threads * k);
+        let mut global_i = Vec::with_capacity(num_threads * k);
+        for (s, i) in chunk_results {
+            global_s.extend_from_slice(&s);
+            global_i.extend_from_slice(&i);
+        }
+        let mut pairs: Vec<(f32, i64)> = global_s
+            .into_iter()
+            .zip(global_i.into_iter())
+            .collect();
+        pairs.sort_unstable_by(|a, b| {
+            b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        pairs.truncate(k);
+        let s: Vec<f32> = pairs.iter().map(|p| p.0).collect();
+        let i: Vec<i64> = pairs.iter().map(|p| p.1).collect();
+        vec![(s, i)]
+    } else {
+        // Sequential/Batch search
+        (0..nq)
+            .into_par_iter()
+            .map(|qi| {
+                let mut heap_s = vec![f32::NEG_INFINITY; k];
+                let mut heap_i = vec![0u32; k];
+                let mut heap_sz = 0usize;
+                let mut heap_min = f32::NEG_INFINITY;
+                let mut heap_mi = 0usize;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    score_8bit_query_into_heap(
+                        &q_for_lut[qi * dim..(qi + 1) * dim],
+                        bias_corrs[qi],
+                        blocked_codes,
+                        centroids,
+                        vec_scales,
+                        dim,
+                        n_vectors,
+                        0,
+                        n_blocks,
+                        mask,
+                        k,
+                        &mut heap_s,
+                        &mut heap_i,
+                        &mut heap_sz,
+                        &mut heap_min,
+                        &mut heap_mi,
+                    );
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    score_8bit_query_into_heap_blocked(
+                        &q_for_lut[qi * dim..(qi + 1) * dim],
+                        bias_corrs[qi],
+                        blocked_codes,
+                        centroids,
+                        vec_scales,
+                        dim,
+                        n_vectors,
+                        0,
+                        n_blocks,
+                        mask,
+                        k,
+                        &mut heap_s,
+                        &mut heap_i,
+                        &mut heap_sz,
+                        &mut heap_min,
+                        &mut heap_mi,
+                    );
+                }
+                let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz]
+                    .iter()
+                    .zip(heap_i[..heap_sz].iter())
+                    .map(|(&s, &i)| (s, i))
+                    .collect();
+                pairs.sort_unstable_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                (
+                    pairs.iter().map(|p| p.0).collect(),
+                    pairs.iter().map(|p| p.1 as i64).collect(),
+                )
+            })
+            .collect()
+    }
 }
 
 /// Apply TQ+ per-coord (shift, scale) calibration to a batch of rotated
@@ -1775,19 +1916,27 @@ fn calibrate_queries(
     let mut q_calib = vec![0.0f32; nq * dim];
     let mut bias_corrs = vec![0.0f32; nq];
 
-    q_calib
-        .par_chunks_mut(dim)
-        .zip(bias_corrs.par_iter_mut())
-        .enumerate()
-        .for_each(|(qi, (calib_row, bias))| {
-            let q_row = &q_rot[qi * dim..(qi + 1) * dim];
-            let mut bc = 0.0f64;
-            for d in 0..dim {
-                calib_row[d] = q_row[d] / tqplus_scale[d];
-                bc -= (q_row[d] as f64) * (tqplus_shift[d] as f64);
-            }
-            *bias = bc as f32;
-        });
+    let calibrate_row = |qi: usize, calib_row: &mut [f32], bias: &mut f32| {
+        let q_row = &q_rot[qi * dim..(qi + 1) * dim];
+        let mut bc = 0.0f64;
+        for d in 0..dim {
+            calib_row[d] = q_row[d] / tqplus_scale[d];
+            bc -= (q_row[d] as f64) * (tqplus_shift[d] as f64);
+        }
+        *bias = bc as f32;
+    };
+
+    // Rayon scheduling costs more than this small loop for an isolated query.
+    if nq == 1 {
+        android_log("[turbovec::search] calibrating query for nq=1");
+        calibrate_row(0, &mut q_calib[..dim], &mut bias_corrs[0]);
+    } else {
+        q_calib
+            .par_chunks_mut(dim)
+            .zip(bias_corrs.par_iter_mut())
+            .enumerate()
+            .for_each(|(qi, (calib_row, bias))| calibrate_row(qi, calib_row, bias));
+    }
 
     (q_calib, bias_corrs)
 }
@@ -1830,7 +1979,20 @@ pub fn search(
     // Much faster than per-query matvec loops because it saturates FMA throughput
     // and reuses the rotation matrix across queries.
     let mut q_rot = vec![0.0f32; nq * dim];
-    {
+    if nq == 1 {
+        android_log("[turbovec::search] rotating query via direct matvec for nq=1");
+        let q_ref = faer::mat::from_row_major_slice::<f32, _, _>(queries, nq, dim);
+        let r_ref = faer::mat::from_row_major_slice::<f32, _, _>(rotation, dim, dim);
+        let out_mut = faer::mat::from_row_major_slice_mut::<f32, _, _>(&mut q_rot, nq, dim);
+        faer::linalg::matmul::matmul(
+            out_mut,
+            q_ref,
+            r_ref.transpose(),
+            None,
+            1.0_f32,
+            faer::Parallelism::None,
+        );
+    } else {
         let q_ref = faer::mat::from_row_major_slice::<f32, _, _>(queries, nq, dim);
         let r_ref = faer::mat::from_row_major_slice::<f32, _, _>(rotation, dim, dim);
         let out_mut = faer::mat::from_row_major_slice_mut::<f32, _, _>(&mut q_rot, nq, dim);
@@ -1895,105 +2057,53 @@ pub fn search(
     // Platform-specific scoring + top-k
     #[cfg(target_arch = "aarch64")]
     let results = {
-        // ARM: 4-query fused scoring (shares code loads + nibble splits across queries)
-        const QBS: usize = 4;
-        let results: Vec<Vec<(Vec<f32>, Vec<i64>)>> = (0..nq)
-            .step_by(QBS)
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map(|qi_start| {
-                let qi_end = (qi_start + QBS).min(nq);
-                let batch_size = qi_end - qi_start;
+        if nq == 1 {
+            let qlut = &query_luts[0];
+            let num_threads = rayon::current_num_threads();
 
-                // Materialize per-query scores rows so the 4-query kernel can
-                // write directly with offset = base_vec.
-                let mut scores_flat = vec![f32::NEG_INFINITY; QBS * n_vectors];
-                let rows: [*mut f32; QBS] = unsafe {
-                    let p = scores_flat.as_mut_ptr();
-                    [p, p.add(n_vectors), p.add(2 * n_vectors), p.add(3 * n_vectors)]
-                };
+            if n_blocks < 128 || num_threads <= 1 {
+                // Sequential fast path for nq=1 on ARM
+                let mut heap_s = vec![f32::NEG_INFINITY; k];
+                let mut heap_i = vec![0u32; k];
+                let mut heap_sz = 0usize;
+                let mut heap_min = f32::NEG_INFINITY;
+                let mut heap_mi = 0usize;
 
-                if batch_size == QBS {
-                    // Fast path: 4-query fused kernel
-                    let lut_refs: [&[u8]; QBS] = [
-                        &query_luts[qi_start].uint8_luts,
-                        &query_luts[qi_start + 1].uint8_luts,
-                        &query_luts[qi_start + 2].uint8_luts,
-                        &query_luts[qi_start + 3].uint8_luts,
-                    ];
-                    let scales: [f32; QBS] = [
-                        query_luts[qi_start].scale,
-                        query_luts[qi_start + 1].scale,
-                        query_luts[qi_start + 2].scale,
-                        query_luts[qi_start + 3].scale,
-                    ];
-                    let biases: [f32; QBS] = [
-                        query_luts[qi_start].bias,
-                        query_luts[qi_start + 1].bias,
-                        query_luts[qi_start + 2].bias,
-                        query_luts[qi_start + 3].bias,
-                    ];
-                    for block_idx in 0..n_blocks {
-                        let base_vec = block_idx * BLOCK;
-                        if !block_has_allowed(mask, base_vec) {
-                            // Mask leaves `scores_flat` at NEG_INFINITY for these
-                            // slots, so the per-query top-k scan below ignores them
-                            // and the skip is correctness-preserving for all 4
-                            // queries in the batch.
-                            continue;
-                        }
-                        let block_offset = block_idx * n_byte_groups * BLOCK;
-                        unsafe {
-                            score_4query_block_neon(
-                                blocked_codes, lut_refs, block_offset, n_byte_groups,
-                                scales, biases, vec_scales, base_vec, n_vectors, rows,
-                            );
-                        }
+                for block_idx in 0..n_blocks {
+                    let base_vec = block_idx * BLOCK;
+                    if !block_has_allowed(mask, base_vec) {
+                        continue;
                     }
-                } else {
-                    // Tail path (batch_size < 4): single-query kernel per query
-                    for qi_off in 0..batch_size {
-                        let qi = qi_start + qi_off;
-                        let qlut = &query_luts[qi];
-                        let row_ptr = rows[qi_off];
-                        for block_idx in 0..n_blocks {
-                            let base_vec = block_idx * BLOCK;
-                            if !block_has_allowed(mask, base_vec) {
-                                continue;
-                            }
-                            let block_offset = block_idx * n_byte_groups * BLOCK;
-                            let end = (base_vec + BLOCK).min(n_vectors);
-                            let mut block_out = [0.0f32; BLOCK];
-                            unsafe {
-                                score_4bit_block_neon(
-                                    blocked_codes, &qlut.uint8_luts, block_offset, n_byte_groups,
-                                    qlut.scale, qlut.bias, vec_scales, base_vec, n_vectors, &mut block_out,
-                                );
-                                for lane in 0..(end - base_vec) {
-                                    *row_ptr.add(base_vec + lane) = block_out[lane];
+                    let block_offset = block_idx * n_byte_groups * BLOCK;
+                    let end = (base_vec + BLOCK).min(n_vectors);
+                    let mut block_out = [0.0f32; BLOCK];
+                    unsafe {
+                        score_4bit_block_neon(
+                            blocked_codes,
+                            &qlut.uint8_luts,
+                            block_offset,
+                            n_byte_groups,
+                            qlut.scale,
+                            qlut.bias,
+                            vec_scales,
+                            base_vec,
+                            n_vectors,
+                            &mut block_out,
+                        );
+                    }
+
+                    let end_lane = end - base_vec;
+                    if heap_sz < k {
+                        for lane in 0..end_lane {
+                            if let Some(m) = mask {
+                                if !mask_allows(m, base_vec + lane) {
+                                    continue;
                                 }
                             }
-                        }
-                    }
-                }
-
-                // Per-query top-k scan over the materialized scores row.
-                (0..batch_size)
-                    .map(|qi_off| {
-                        let row_start = qi_off * n_vectors;
-                        let row = &scores_flat[row_start..row_start + n_vectors];
-                        let mut heap_s = vec![f32::NEG_INFINITY; k];
-                        let mut heap_i = vec![0u32; k];
-                        let mut heap_sz = 0usize;
-                        let mut heap_min = f32::NEG_INFINITY;
-                        let mut heap_mi = 0usize;
-                        for (i, &s) in row.iter().enumerate() {
-                            if let Some(m) = mask {
-                                if !mask_allows(m, i) { continue; }
-                            }
+                            let score = block_out[lane];
                             if heap_sz < k {
-                                heap_s[heap_sz] = s;
-                                heap_i[heap_sz] = i as u32;
+                                heap_s[heap_sz] = score;
+                                heap_i[heap_sz] = (base_vec + lane) as u32;
                                 heap_sz += 1;
                                 if heap_sz == k {
                                     heap_min = heap_s[0];
@@ -2005,9 +2115,9 @@ pub fn search(
                                         }
                                     }
                                 }
-                            } else if s > heap_min {
-                                heap_s[heap_mi] = s;
-                                heap_i[heap_mi] = i as u32;
+                            } else if score > heap_min {
+                                heap_s[heap_mi] = score;
+                                heap_i[heap_mi] = (base_vec + lane) as u32;
                                 heap_min = heap_s[0];
                                 heap_mi = 0;
                                 for h in 1..k {
@@ -2018,54 +2128,345 @@ pub fn search(
                                 }
                             }
                         }
-                        let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz].iter()
+                    } else {
+                        // Inline threshold check: skip the block if no lane can beat heap_min
+                        let mut any_greater = false;
+                        for lane in 0..end_lane {
+                            if block_out[lane] > heap_min {
+                                any_greater = true;
+                                break;
+                            }
+                        }
+                        if !any_greater {
+                            continue;
+                        }
+
+                        for lane in 0..end_lane {
+                            if let Some(m) = mask {
+                                if !mask_allows(m, base_vec + lane) {
+                                    continue;
+                                }
+                            }
+                            let score = block_out[lane];
+                            if score > heap_min {
+                                heap_s[heap_mi] = score;
+                                heap_i[heap_mi] = (base_vec + lane) as u32;
+                                heap_mi = 0;
+                                for h in 1..k {
+                                    if heap_s[h] < heap_s[heap_mi] {
+                                        heap_mi = h;
+                                    }
+                                }
+                                heap_min = heap_s[heap_mi];
+                            }
+                        }
+                    }
+                }
+
+                let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz]
+                    .iter()
+                    .zip(heap_i[..heap_sz].iter())
+                    .map(|(&s, &i)| (s, i))
+                    .collect();
+                pairs.sort_unstable_by(|a, b| {
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let s: Vec<f32> = pairs.iter().map(|p| p.0).collect();
+                let i: Vec<i64> = pairs.iter().map(|p| p.1 as i64).collect();
+                vec![(s, i)]
+            } else {
+                // Parallelized over database blocks using Rayon
+                let chunk_size = (n_blocks + num_threads - 1) / num_threads;
+                let chunk_results: Vec<(Vec<f32>, Vec<i64>)> = (0..num_threads)
+                    .into_par_iter()
+                    .map(|thread_idx| {
+                        let start_block = thread_idx * chunk_size;
+                        let end_block = ((thread_idx + 1) * chunk_size).min(n_blocks);
+                        if start_block >= end_block {
+                            return (Vec::new(), Vec::new());
+                        }
+
+                        let mut heap_s = vec![f32::NEG_INFINITY; k];
+                        let mut heap_i = vec![0u32; k];
+                        let mut heap_sz = 0usize;
+                        let mut heap_min = f32::NEG_INFINITY;
+                        let mut heap_mi = 0usize;
+
+                        for block_idx in start_block..end_block {
+                            let base_vec = block_idx * BLOCK;
+                            if !block_has_allowed(mask, base_vec) {
+                                continue;
+                            }
+                            let block_offset = block_idx * n_byte_groups * BLOCK;
+                            let end = (base_vec + BLOCK).min(n_vectors);
+                            let mut block_out = [0.0f32; BLOCK];
+                            unsafe {
+                                score_4bit_block_neon(
+                                    blocked_codes,
+                                    &qlut.uint8_luts,
+                                    block_offset,
+                                    n_byte_groups,
+                                    qlut.scale,
+                                    qlut.bias,
+                                    vec_scales,
+                                    base_vec,
+                                    n_vectors,
+                                    &mut block_out,
+                                );
+                            }
+
+                            let end_lane = end - base_vec;
+                            if heap_sz < k {
+                                for lane in 0..end_lane {
+                                    if let Some(m) = mask {
+                                        if !mask_allows(m, base_vec + lane) {
+                                            continue;
+                                        }
+                                    }
+                                    let score = block_out[lane];
+                                    if heap_sz < k {
+                                        heap_s[heap_sz] = score;
+                                        heap_i[heap_sz] = (base_vec + lane) as u32;
+                                        heap_sz += 1;
+                                        if heap_sz == k {
+                                            heap_min = heap_s[0];
+                                            heap_mi = 0;
+                                            for h in 1..k {
+                                                if heap_s[h] < heap_min {
+                                                    heap_min = heap_s[h];
+                                                    heap_mi = h;
+                                                }
+                                            }
+                                        }
+                                    } else if score > heap_min {
+                                        heap_s[heap_mi] = score;
+                                        heap_i[heap_mi] = (base_vec + lane) as u32;
+                                        heap_min = heap_s[0];
+                                        heap_mi = 0;
+                                        for h in 1..k {
+                                            if heap_s[h] < heap_min {
+                                                heap_min = heap_s[h];
+                                                heap_mi = h;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let mut any_greater = false;
+                                for lane in 0..end_lane {
+                                    if block_out[lane] > heap_min {
+                                        any_greater = true;
+                                        break;
+                                    }
+                                }
+                                if !any_greater {
+                                    continue;
+                                }
+
+                                for lane in 0..end_lane {
+                                    if let Some(m) = mask {
+                                        if !mask_allows(m, base_vec + lane) {
+                                            continue;
+                                        }
+                                    }
+                                    let score = block_out[lane];
+                                    if score > heap_min {
+                                        heap_s[heap_mi] = score;
+                                        heap_i[heap_mi] = (base_vec + lane) as u32;
+                                        heap_mi = 0;
+                                        for h in 1..k {
+                                            if heap_s[h] < heap_s[heap_mi] {
+                                                heap_mi = h;
+                                            }
+                                        }
+                                        heap_min = heap_s[heap_mi];
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz]
+                            .iter()
                             .zip(heap_i[..heap_sz].iter())
-                            .map(|(&s, &i)| (s, i)).collect();
-                        pairs.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                            .map(|(&s, &i)| (s, i))
+                            .collect();
+                        pairs.sort_unstable_by(|a, b| {
+                            b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                        });
                         let s: Vec<f32> = pairs.iter().map(|p| p.0).collect();
                         let i: Vec<i64> = pairs.iter().map(|p| p.1 as i64).collect();
                         (s, i)
                     })
-                    .collect()
-            })
-            .collect();
-        results.into_iter().flatten().collect::<Vec<_>>()
+                    .collect();
+
+                let mut global_s = Vec::with_capacity(num_threads * k);
+                let mut global_i = Vec::with_capacity(num_threads * k);
+                for (s, i) in chunk_results {
+                    global_s.extend_from_slice(&s);
+                    global_i.extend_from_slice(&i);
+                }
+                let mut pairs: Vec<(f32, i64)> = global_s
+                    .into_iter()
+                    .zip(global_i.into_iter())
+                    .collect();
+                pairs.sort_unstable_by(|a, b| {
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                pairs.truncate(k);
+                let s: Vec<f32> = pairs.iter().map(|p| p.0).collect();
+                let i: Vec<i64> = pairs.iter().map(|p| p.1).collect();
+                vec![(s, i)]
+            }
+        } else {
+            // ARM: 4-query fused scoring (shares code loads + nibble splits across queries)
+            const QBS: usize = 4;
+            let results: Vec<Vec<(Vec<f32>, Vec<i64>)>> = (0..nq)
+                .step_by(QBS)
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .map(|qi_start| {
+                    let qi_end = (qi_start + QBS).min(nq);
+                    let batch_size = qi_end - qi_start;
+
+                    // Materialize per-query scores rows so the 4-query kernel can
+                    // write directly with offset = base_vec.
+                    let mut scores_flat = vec![f32::NEG_INFINITY; QBS * n_vectors];
+                    let rows: [*mut f32; QBS] = unsafe {
+                        let p = scores_flat.as_mut_ptr();
+                        [p, p.add(n_vectors), p.add(2 * n_vectors), p.add(3 * n_vectors)]
+                    };
+
+                    if batch_size == QBS {
+                        // Fast path: 4-query fused kernel
+                        let lut_refs: [&[u8]; QBS] = [
+                            &query_luts[qi_start].uint8_luts,
+                            &query_luts[qi_start + 1].uint8_luts,
+                            &query_luts[qi_start + 2].uint8_luts,
+                            &query_luts[qi_start + 3].uint8_luts,
+                        ];
+                        let scales: [f32; QBS] = [
+                            query_luts[qi_start].scale,
+                            query_luts[qi_start + 1].scale,
+                            query_luts[qi_start + 2].scale,
+                            query_luts[qi_start + 3].scale,
+                        ];
+                        let biases: [f32; QBS] = [
+                            query_luts[qi_start].bias,
+                            query_luts[qi_start + 1].bias,
+                            query_luts[qi_start + 2].bias,
+                            query_luts[qi_start + 3].bias,
+                        ];
+                        for block_idx in 0..n_blocks {
+                            let base_vec = block_idx * BLOCK;
+                            if !block_has_allowed(mask, base_vec) {
+                                // Mask leaves `scores_flat` at NEG_INFINITY for these
+                                // slots, so the per-query top-k scan below ignores them
+                                // and the skip is correctness-preserving for all 4
+                                // queries in the batch.
+                                continue;
+                            }
+                            let block_offset = block_idx * n_byte_groups * BLOCK;
+                            unsafe {
+                                score_4query_block_neon(
+                                    blocked_codes, lut_refs, block_offset, n_byte_groups,
+                                    scales, biases, vec_scales, base_vec, n_vectors, rows,
+                                );
+                            }
+                        }
+                    } else {
+                        // Tail path (batch_size < 4): single-query kernel per query
+                        for qi_off in 0..batch_size {
+                            let qi = qi_start + qi_off;
+                            let qlut = &query_luts[qi];
+                            let row_ptr = rows[qi_off];
+                            for block_idx in 0..n_blocks {
+                                let base_vec = block_idx * BLOCK;
+                                if !block_has_allowed(mask, base_vec) {
+                                    continue;
+                                }
+                                let block_offset = block_idx * n_byte_groups * BLOCK;
+                                let end = (base_vec + BLOCK).min(n_vectors);
+                                let mut block_out = [0.0f32; BLOCK];
+                                unsafe {
+                                    score_4bit_block_neon(
+                                        blocked_codes, &qlut.uint8_luts, block_offset, n_byte_groups,
+                                        qlut.scale, qlut.bias, vec_scales, base_vec, n_vectors, &mut block_out,
+                                    );
+                                    for lane in 0..(end - base_vec) {
+                                        *row_ptr.add(base_vec + lane) = block_out[lane];
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Per-query top-k scan over the materialized scores row.
+                    (0..batch_size)
+                        .map(|qi_off| {
+                            let row_start = qi_off * n_vectors;
+                            let row = &scores_flat[row_start..row_start + n_vectors];
+                            let mut heap_s = vec![f32::NEG_INFINITY; k];
+                            let mut heap_i = vec![0u32; k];
+                            let mut heap_sz = 0usize;
+                            let mut heap_min = f32::NEG_INFINITY;
+                            let mut heap_mi = 0usize;
+                            for (i, &s) in row.iter().enumerate() {
+                                if let Some(m) = mask {
+                                    if !mask_allows(m, i) { continue; }
+                                }
+                                if heap_sz < k {
+                                    heap_s[heap_sz] = s;
+                                    heap_i[heap_sz] = i as u32;
+                                    heap_sz += 1;
+                                    if heap_sz == k {
+                                        heap_min = heap_s[0];
+                                        heap_mi = 0;
+                                        for h in 1..k {
+                                            if heap_s[h] < heap_min {
+                                                heap_min = heap_s[h];
+                                                heap_mi = h;
+                                            }
+                                        }
+                                    }
+                                } else if s > heap_min {
+                                    heap_s[heap_mi] = s;
+                                    heap_i[heap_mi] = i as u32;
+                                    heap_min = heap_s[0];
+                                    heap_mi = 0;
+                                    for h in 1..k {
+                                        if heap_s[h] < heap_min {
+                                            heap_min = heap_s[h];
+                                            heap_mi = h;
+                                        }
+                                    }
+                                }
+                            }
+                            let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz].iter()
+                                .zip(heap_i[..heap_sz].iter())
+                                .map(|(&s, &i)| (s, i)).collect();
+                            pairs.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                            let s: Vec<f32> = pairs.iter().map(|p| p.0).collect();
+                            let i: Vec<i64> = pairs.iter().map(|p| p.1 as i64).collect();
+                            (s, i)
+                        })
+                        .collect()
+                })
+                .collect();
+            results.into_iter().flatten().collect::<Vec<_>>()
+        }
     };
 
     #[cfg(target_arch = "x86_64")]
     let results = {
-        const NQ_BATCH: usize = 4;
-        let results: Vec<(Vec<f32>, Vec<i64>)> = (0..nq)
-            .step_by(NQ_BATCH)
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .flat_map(|qi_start| {
-                let qi_end = (qi_start + NQ_BATCH).min(nq);
-                let batch_nq = qi_end - qi_start;
-                let pad_qi = qi_end - 1;
-                let lut_refs: Vec<&[u8]> = (0..NQ_BATCH)
-                    .map(|i| {
-                        let qi = if qi_start + i < qi_end { qi_start + i } else { pad_qi };
-                        query_luts[qi].uint8_luts.as_slice()
-                    }).collect();
-                let scale_vals: Vec<f32> = (0..NQ_BATCH)
-                    .map(|i| {
-                        let qi = if qi_start + i < qi_end { qi_start + i } else { pad_qi };
-                        query_luts[qi].scale
-                    }).collect();
-                let bias_vals: Vec<f32> = (0..NQ_BATCH)
-                    .map(|i| {
-                        let qi = if qi_start + i < qi_end { qi_start + i } else { pad_qi };
-                        query_luts[qi].bias
-                    }).collect();
-
-                let mut heap_scores: Vec<Vec<f32>> = (0..batch_nq)
-                    .map(|_| vec![f32::NEG_INFINITY; k]).collect();
-                let mut heap_indices: Vec<Vec<u32>> = (0..batch_nq)
-                    .map(|_| vec![0u32; k]).collect();
-                let mut heap_sizes = vec![0usize; batch_nq];
-                let mut heap_mins = vec![f32::NEG_INFINITY; batch_nq];
-                let mut heap_min_idxs = vec![0usize; batch_nq];
+        if nq == 1 {
+            let qlut = &query_luts[0];
+            let num_threads = rayon::current_num_threads();
+            if n_blocks < 128 || num_threads <= 1 {
+                let mut heap_scores: Vec<Vec<f32>> = vec![vec![f32::NEG_INFINITY; k]; 1];
+                let mut heap_indices: Vec<Vec<u32>> = vec![vec![0u32; k]; 1];
+                let mut heap_sizes = vec![0usize; 1];
+                let mut heap_mins = vec![f32::NEG_INFINITY; 1];
+                let mut heap_min_idxs = vec![0usize; 1];
 
                 #[cfg(test)]
                 let force_scalar =
@@ -2079,74 +2480,230 @@ pub fn search(
                         && is_x86_feature_detected!("avx512f")
                     {
                         search_multi_query_avx512bw(
-                            blocked_codes, &lut_refs, &scale_vals, &bias_vals,
+                            blocked_codes, &vec![qlut.uint8_luts.as_slice(); 4], &vec![qlut.scale; 4], &vec![qlut.bias; 4],
                             n_byte_groups, vec_scales, n_vectors,
-                            batch_nq, k, mask,
+                            1, k, mask,
                             &mut heap_scores, &mut heap_indices,
                             &mut heap_sizes, &mut heap_mins, &mut heap_min_idxs,
                         );
                     } else if !force_scalar && is_x86_feature_detected!("avx2") {
                         search_multi_query_avx2(
-                            blocked_codes, &lut_refs, &scale_vals, &bias_vals,
+                            blocked_codes, &vec![qlut.uint8_luts.as_slice(); 4], &vec![qlut.scale; 4], &vec![qlut.bias; 4],
                             n_byte_groups, vec_scales, n_vectors,
-                            batch_nq, k, mask,
+                            1, k, mask,
                             &mut heap_scores, &mut heap_indices,
                             &mut heap_sizes, &mut heap_mins, &mut heap_min_idxs,
                         );
                     } else {
-                        // Neither AVX-512 BW nor AVX2 detected at runtime on
-                        // this x86_64 CPU. Previously this fell through to
-                        // an empty `unsafe { }` block and `heap_sizes` stayed
-                        // at 0 — `search` then returned empty top-k results
-                        // for every query with no error signal. Fall back to
-                        // per-query scalar scoring instead.
-                        for qo in 0..batch_nq {
+                        score_query_into_heap(
+                            &qlut.uint8_luts,
+                            qlut.scale,
+                            qlut.bias,
+                            blocked_codes,
+                            vec_scales,
+                            n_byte_groups,
+                            n_vectors,
+                            0,
+                            n_blocks,
+                            mask,
+                            k,
+                            &mut heap_scores[0],
+                            &mut heap_indices[0],
+                            &mut heap_sizes[0],
+                            &mut heap_mins[0],
+                            &mut heap_min_idxs[0],
+                        );
+                    }
+                }
+                let sz = heap_sizes[0];
+                let mut pairs: Vec<(f32, u32)> = heap_scores[0][..sz].iter()
+                    .zip(heap_indices[0][..sz].iter())
+                    .map(|(&s, &i)| (s, i)).collect();
+                pairs.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                vec![(
+                    pairs.iter().map(|p| p.0).collect::<Vec<f32>>(),
+                    pairs.iter().map(|p| p.1 as i64).collect::<Vec<i64>>(),
+                )]
+            } else {
+                let chunk_size = (n_blocks + num_threads - 1) / num_threads;
+                let chunk_results: Vec<(Vec<f32>, Vec<i64>)> = (0..num_threads)
+                    .into_par_iter()
+                    .map(|thread_idx| {
+                        let start_block = thread_idx * chunk_size;
+                        let end_block = ((thread_idx + 1) * chunk_size).min(n_blocks);
+                        if start_block >= end_block {
+                            return (Vec::new(), Vec::new());
+                        }
+                        let mut heap_scores = vec![f32::NEG_INFINITY; k];
+                        let mut heap_indices = vec![0u32; k];
+                        let mut heap_sz = 0usize;
+                        let mut heap_min = f32::NEG_INFINITY;
+                        let mut heap_mi = 0usize;
+
+                        unsafe {
                             score_query_into_heap(
-                                lut_refs[qo],
-                                scale_vals[qo],
-                                bias_vals[qo],
+                                &qlut.uint8_luts,
+                                qlut.scale,
+                                qlut.bias,
                                 blocked_codes,
                                 vec_scales,
                                 n_byte_groups,
                                 n_vectors,
-                                n_blocks,
+                                start_block,
+                                end_block,
                                 mask,
                                 k,
-                                &mut heap_scores[qo],
-                                &mut heap_indices[qo],
-                                &mut heap_sizes[qo],
-                                &mut heap_mins[qo],
-                                &mut heap_min_idxs[qo],
+                                &mut heap_scores,
+                                &mut heap_indices,
+                                &mut heap_sz,
+                                &mut heap_min,
+                                &mut heap_mi,
                             );
                         }
-                    }
-                }
+                        let mut pairs: Vec<(f32, u32)> = heap_scores[..heap_sz].iter()
+                            .zip(heap_indices[..heap_sz].iter())
+                            .map(|(&s, &i)| (s, i)).collect();
+                        pairs.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                        (
+                            pairs.iter().map(|p| p.0).collect::<Vec<f32>>(),
+                            pairs.iter().map(|p| p.1 as i64).collect::<Vec<i64>>(),
+                        )
+                    })
+                    .collect();
 
-                let mut batch_results = Vec::with_capacity(batch_nq);
-                for qo in 0..batch_nq {
-                    let sz = heap_sizes[qo];
-                    let mut pairs: Vec<(f32, u32)> = heap_scores[qo][..sz].iter()
-                        .zip(heap_indices[qo][..sz].iter())
-                        .map(|(&s, &i)| (s, i)).collect();
-                    pairs.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                    batch_results.push((
-                        pairs.iter().map(|p| p.0).collect::<Vec<f32>>(),
-                        pairs.iter().map(|p| p.1 as i64).collect::<Vec<i64>>(),
-                    ));
+                let mut global_s = Vec::with_capacity(num_threads * k);
+                let mut global_i = Vec::with_capacity(num_threads * k);
+                for (s, i) in chunk_results {
+                    global_s.extend_from_slice(&s);
+                    global_i.extend_from_slice(&i);
                 }
-                batch_results
-            })
-            .collect();
-        results
+                let mut pairs: Vec<(f32, i64)> = global_s
+                    .into_iter()
+                    .zip(global_i.into_iter())
+                    .collect();
+                pairs.sort_unstable_by(|a, b| {
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                pairs.truncate(k);
+                let s: Vec<f32> = pairs.iter().map(|p| p.0).collect();
+                let i: Vec<i64> = pairs.iter().map(|p| p.1).collect();
+                vec![(s, i)]
+            }
+        } else {
+            const NQ_BATCH: usize = 4;
+            let results: Vec<(Vec<f32>, Vec<i64>)> = (0..nq)
+                .step_by(NQ_BATCH)
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .flat_map(|qi_start| {
+                    let qi_end = (qi_start + NQ_BATCH).min(nq);
+                    let batch_nq = qi_end - qi_start;
+                    let pad_qi = qi_end - 1;
+                    let lut_refs: Vec<&[u8]> = (0..NQ_BATCH)
+                        .map(|i| {
+                            let qi = if qi_start + i < qi_end { qi_start + i } else { pad_qi };
+                            query_luts[qi].uint8_luts.as_slice()
+                        }).collect();
+                    let scale_vals: Vec<f32> = (0..NQ_BATCH)
+                        .map(|i| {
+                            let qi = if qi_start + i < qi_end { qi_start + i } else { pad_qi };
+                            query_luts[qi].scale
+                        }).collect();
+                    let bias_vals: Vec<f32> = (0..NQ_BATCH)
+                        .map(|i| {
+                            let qi = if qi_start + i < qi_end { qi_start + i } else { pad_qi };
+                            query_luts[qi].bias
+                        }).collect();
+
+                    let mut heap_scores: Vec<Vec<f32>> = (0..batch_nq)
+                        .map(|_| vec![f32::NEG_INFINITY; k]).collect();
+                    let mut heap_indices: Vec<Vec<u32>> = (0..batch_nq)
+                        .map(|_| vec![0u32; k]).collect();
+                    let mut heap_sizes = vec![0usize; batch_nq];
+                    let mut heap_mins = vec![f32::NEG_INFINITY; batch_nq];
+                    let mut heap_min_idxs = vec![0usize; batch_nq];
+
+                    #[cfg(test)]
+                    let force_scalar =
+                        FORCE_SCALAR_FALLBACK.load(std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(not(test))]
+                    let force_scalar = false;
+
+                    unsafe {
+                        if !force_scalar
+                            && is_x86_feature_detected!("avx512bw")
+                            && is_x86_feature_detected!("avx512f")
+                        {
+                            search_multi_query_avx512bw(
+                                blocked_codes, &lut_refs, &scale_vals, &bias_vals,
+                                n_byte_groups, vec_scales, n_vectors,
+                                batch_nq, k, mask,
+                                &mut heap_scores, &mut heap_indices,
+                                &mut heap_sizes, &mut heap_mins, &mut heap_min_idxs,
+                            );
+                        } else if !force_scalar && is_x86_feature_detected!("avx2") {
+                            search_multi_query_avx2(
+                                blocked_codes, &lut_refs, &scale_vals, &bias_vals,
+                                n_byte_groups, vec_scales, n_vectors,
+                                batch_nq, k, mask,
+                                &mut heap_scores, &mut heap_indices,
+                                &mut heap_sizes, &mut heap_mins, &mut heap_min_idxs,
+                            );
+                        } else {
+                            // Neither AVX-512 BW nor AVX2 detected at runtime on
+                            // this x86_64 CPU. Previously this fell through to
+                            // an empty `unsafe { }` block and `heap_sizes` stayed
+                            // at 0 — `search` then returned empty top-k results
+                            // for every query with no error signal. Fall back to
+                            // per-query scalar scoring instead.
+                            for qo in 0..batch_nq {
+                                score_query_into_heap(
+                                    lut_refs[qo],
+                                    scale_vals[qo],
+                                    bias_vals[qo],
+                                    blocked_codes,
+                                    vec_scales,
+                                    n_byte_groups,
+                                    n_vectors,
+                                    0,
+                                    n_blocks,
+                                    mask,
+                                    k,
+                                    &mut heap_scores[qo],
+                                    &mut heap_indices[qo],
+                                    &mut heap_sizes[qo],
+                                    &mut heap_mins[qo],
+                                    &mut heap_min_idxs[qo],
+                                );
+                            }
+                        }
+                    }
+
+                    let mut batch_results = Vec::with_capacity(batch_nq);
+                    for qo in 0..batch_nq {
+                        let sz = heap_sizes[qo];
+                        let mut pairs: Vec<(f32, u32)> = heap_scores[qo][..sz].iter()
+                            .zip(heap_indices[qo][..sz].iter())
+                            .map(|(&s, &i)| (s, i)).collect();
+                        pairs.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                        batch_results.push((
+                            pairs.iter().map(|p| p.0).collect::<Vec<f32>>(),
+                            pairs.iter().map(|p| p.1 as i64).collect::<Vec<i64>>(),
+                        ));
+                    }
+                    batch_results
+                })
+                .collect();
+            results
+        }
     };
 
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let results = {
-        // Scalar fallback for architectures without a SIMD kernel.
-        let results: Vec<(Vec<f32>, Vec<i64>)> = (0..nq)
-            .into_par_iter()
-            .map(|qi| {
-                let qlut = &query_luts[qi];
+        if nq == 1 {
+            let qlut = &query_luts[0];
+            let num_threads = rayon::current_num_threads();
+            if n_blocks < 128 || num_threads <= 1 {
                 let mut heap_s = vec![f32::NEG_INFINITY; k];
                 let mut heap_i = vec![0u32; k];
                 let mut heap_sz = 0usize;
@@ -2160,6 +2717,7 @@ pub fn search(
                     vec_scales,
                     n_byte_groups,
                     n_vectors,
+                    0,
                     n_blocks,
                     mask,
                     k,
@@ -2172,10 +2730,102 @@ pub fn search(
                 let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz].iter()
                     .zip(heap_i[..heap_sz].iter()).map(|(&s, &i)| (s, i)).collect();
                 pairs.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                (pairs.iter().map(|p| p.0).collect(), pairs.iter().map(|p| p.1 as i64).collect())
-            })
-            .collect();
-        results
+                vec![(pairs.iter().map(|p| p.0).collect(), pairs.iter().map(|p| p.1 as i64).collect())]
+            } else {
+                let chunk_size = (n_blocks + num_threads - 1) / num_threads;
+                let chunk_results: Vec<(Vec<f32>, Vec<i64>)> = (0..num_threads)
+                    .into_par_iter()
+                    .map(|thread_idx| {
+                        let start_block = thread_idx * chunk_size;
+                        let end_block = ((thread_idx + 1) * chunk_size).min(n_blocks);
+                        if start_block >= end_block {
+                            return (Vec::new(), Vec::new());
+                        }
+                        let mut heap_s = vec![f32::NEG_INFINITY; k];
+                        let mut heap_i = vec![0u32; k];
+                        let mut heap_sz = 0usize;
+                        let mut heap_min = f32::NEG_INFINITY;
+                        let mut heap_mi = 0usize;
+                        score_query_into_heap(
+                            &qlut.uint8_luts,
+                            qlut.scale,
+                            qlut.bias,
+                            blocked_codes,
+                            vec_scales,
+                            n_byte_groups,
+                            n_vectors,
+                            start_block,
+                            end_block,
+                            mask,
+                            k,
+                            &mut heap_s,
+                            &mut heap_i,
+                            &mut heap_sz,
+                            &mut heap_min,
+                            &mut heap_mi,
+                        );
+                        let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz].iter()
+                            .zip(heap_i[..heap_sz].iter()).map(|(&s, &i)| (s, i)).collect();
+                        pairs.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                        (pairs.iter().map(|p| p.0).collect(), pairs.iter().map(|p| p.1 as i64).collect())
+                    })
+                    .collect();
+
+                let mut global_s = Vec::with_capacity(num_threads * k);
+                let mut global_i = Vec::with_capacity(num_threads * k);
+                for (s, i) in chunk_results {
+                    global_s.extend_from_slice(&s);
+                    global_i.extend_from_slice(&i);
+                }
+                let mut pairs: Vec<(f32, i64)> = global_s
+                    .into_iter()
+                    .zip(global_i.into_iter())
+                    .collect();
+                pairs.sort_unstable_by(|a, b| {
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                pairs.truncate(k);
+                let s: Vec<f32> = pairs.iter().map(|p| p.0).collect();
+                let i: Vec<i64> = pairs.iter().map(|p| p.1).collect();
+                vec![(s, i)]
+            }
+        } else {
+            // Scalar fallback for architectures without a SIMD kernel.
+            let results: Vec<(Vec<f32>, Vec<i64>)> = (0..nq)
+                .into_par_iter()
+                .map(|qi| {
+                    let qlut = &query_luts[qi];
+                    let mut heap_s = vec![f32::NEG_INFINITY; k];
+                    let mut heap_i = vec![0u32; k];
+                    let mut heap_sz = 0usize;
+                    let mut heap_min = f32::NEG_INFINITY;
+                    let mut heap_mi = 0usize;
+                    score_query_into_heap(
+                        &qlut.uint8_luts,
+                        qlut.scale,
+                        qlut.bias,
+                        blocked_codes,
+                        vec_scales,
+                        n_byte_groups,
+                        n_vectors,
+                        0,
+                        n_blocks,
+                        mask,
+                        k,
+                        &mut heap_s,
+                        &mut heap_i,
+                        &mut heap_sz,
+                        &mut heap_min,
+                        &mut heap_mi,
+                    );
+                    let mut pairs: Vec<(f32, u32)> = heap_s[..heap_sz].iter()
+                        .zip(heap_i[..heap_sz].iter()).map(|(&s, &i)| (s, i)).collect();
+                    pairs.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                    (pairs.iter().map(|p| p.0).collect(), pairs.iter().map(|p| p.1 as i64).collect())
+                })
+                .collect();
+            results
+        }
     };
 
     // Flatten into (scores, indices)

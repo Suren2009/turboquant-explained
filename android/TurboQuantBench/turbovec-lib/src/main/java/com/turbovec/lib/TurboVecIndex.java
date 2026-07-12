@@ -238,16 +238,17 @@ public final class TurboVecIndex implements AutoCloseable {
      * @param k       maximum results per query
      * @param scores  output: pre-allocated {@code float[queryCount * k]}
      * @param ids     output: pre-allocated {@code long[queryCount * k]}
-     * @return actual number of results filled ({@code ≤ queryCount * k}); may be
-     *         less when the index has fewer than {@code k} vectors
-     * @throws IllegalArgumentException if queries is null, k is negative,
-     *                                  or output arrays are too small
      */
     public int search(float[] queries, int k, float[] scores, long[] ids) {
+        return search(queries, k, scores, ids, 0);
+    }
+
+    public int search(float[] queries, int k, float[] scores, long[] ids, int maxThreads) {
         long h = handle;
         if (h == 0L) throw new IllegalStateException("TurboVecIndex is closed");
         if (queries == null) throw new IllegalArgumentException("queries must not be null");
         if (k < 0) throw new IllegalArgumentException("k must be non-negative");
+        if (maxThreads < 0) throw new IllegalArgumentException("maxThreads must be non-negative");
         if (scores == null || ids == null) {
             throw new IllegalArgumentException("scores and ids output arrays must not be null");
         }
@@ -266,7 +267,7 @@ public final class TurboVecIndex implements AutoCloseable {
             throw new IllegalArgumentException(
                     "ids array too small: need " + required + ", got " + ids.length);
         }
-        return nativeIdMapSearch(h, queries, k, scores, ids);
+        return nativeIdMapSearch(h, queries, k, scores, ids, maxThreads);
     }
 
     /**
@@ -285,10 +286,15 @@ public final class TurboVecIndex implements AutoCloseable {
      * @throws IllegalStateException    if the index has been closed
      */
     public SearchResult search(float[] queries, int k) {
+        return search(queries, k, 0);
+    }
+
+    public SearchResult search(float[] queries, int k, int maxThreads) {
         long h = handle;
         if (h == 0L) throw new IllegalStateException("TurboVecIndex is closed");
         if (queries == null) throw new IllegalArgumentException("queries must not be null");
         if (k < 0)  throw new IllegalArgumentException("k must be non-negative");
+        if (maxThreads < 0) throw new IllegalArgumentException("maxThreads must be non-negative");
 
         int currentDim = nativeIdMapDim(h);
         if (currentDim > 0 && queries.length % currentDim != 0) {
@@ -302,7 +308,7 @@ public final class TurboVecIndex implements AutoCloseable {
 
         // Delegate entirely to native: it allocates float[], long[], and the
         // SearchResult object itself via JNI — no Java-side allocation here.
-        SearchResult result = nativeIdMapSearchResult(h, queries, k);
+        SearchResult result = nativeIdMapSearchResult(h, queries, k, maxThreads);
         return result != null ? result : new SearchResult(new float[0], new long[0], 0);
     }
 
@@ -376,8 +382,8 @@ public final class TurboVecIndex implements AutoCloseable {
     private static native void        nativeIdMapFree(long handle);
     private static native void        nativeIdMapAdd(long handle, float[] vectors, int dim, long[] ids);
     private static native int         nativeIdMapSearch(long handle, float[] queries, int k,
-                                                        float[] outScores, long[] outIds);
-    private static native SearchResult nativeIdMapSearchResult(long handle, float[] queries, int k);
+                                                        float[] outScores, long[] outIds, int maxThreads);
+    private static native SearchResult nativeIdMapSearchResult(long handle, float[] queries, int k, int maxThreads);
     private static native boolean     nativeIdMapRemove(long handle, long id);
     private static native void        nativeIdMapWrite(long handle, String path) throws IOException;
     private static native void        nativeIdMapPrepare(long handle);

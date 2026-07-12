@@ -19,6 +19,9 @@ import com.turbovec.lib.TurboVecIndex;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.BufferedReader;
+import java.io.FileReader;
+import android.os.Environment;
 import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
@@ -39,7 +42,7 @@ public final class MainActivity extends AppCompatActivity {
     // ─── Default index config ────────────────────────────────────────────────────
     private static final int    DEFAULT_DIM      = 384;
     private static final int    DEFAULT_BIT_WIDTH = 4;
-    private static final int    SEARCH_K          = 3;
+    private static final int    SEARCH_K          = 15;
 
     // Test vector IDs inserted by "Insert Vectors"
     private static final long[] TEST_IDS = { 101L, 102L, 103L, 104L, 105L };
@@ -50,9 +53,9 @@ public final class MainActivity extends AppCompatActivity {
     private final Handler         mainHandler = new Handler(Looper.getMainLooper());
 
     // ─── Views ───────────────────────────────────────────────────────────────────
-    private EditText      etDim, etFilePath;
+    private EditText      etDim, etFilePath, etThreads;
     private RadioGroup    rgBitWidth;
-    private Button        btnCreate, btnLoad, btnInsert, btnSearch, btnDelete, btnSave, btnClear;
+    private Button        btnCreate, btnLoad, btnInsert, btnSearch, btnDelete, btnSave, btnClear, btnBulkIndex, btnBulkSearch;
     private LinearLayout  resultsCard, resultsContainer;
     private TextView      tvResultCount, tvConsole;
     private ScrollView    consoleScroll;
@@ -66,6 +69,13 @@ public final class MainActivity extends AppCompatActivity {
 
         bindViews();
         wireButtons();
+
+        // Request storage permission
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE}, 100);
+            }
+        }
 
         // Set a sensible default file path
         File defaultFile = new File(getFilesDir(), "turbovec_index.tvim");
@@ -87,6 +97,7 @@ public final class MainActivity extends AppCompatActivity {
     private void bindViews() {
         etDim           = findViewById(R.id.et_dim);
         etFilePath      = findViewById(R.id.et_filepath);
+        etThreads       = findViewById(R.id.et_threads);
         rgBitWidth      = findViewById(R.id.rg_bitwidth);
         btnCreate       = findViewById(R.id.btn_create);
         btnLoad         = findViewById(R.id.btn_load);
@@ -95,6 +106,8 @@ public final class MainActivity extends AppCompatActivity {
         btnDelete       = findViewById(R.id.btn_delete);
         btnSave         = findViewById(R.id.btn_save);
         btnClear        = findViewById(R.id.btn_clear);
+        btnBulkIndex    = findViewById(R.id.btn_bulk_index);
+        btnBulkSearch   = findViewById(R.id.btn_bulk_search);
         resultsCard     = findViewById(R.id.results_card);
         resultsContainer = findViewById(R.id.results_container);
         tvResultCount   = findViewById(R.id.tv_result_count);
@@ -110,6 +123,8 @@ public final class MainActivity extends AppCompatActivity {
         btnDelete.setOnClickListener(v -> handleDelete());
         btnSave  .setOnClickListener(v -> handleSave());
         btnClear .setOnClickListener(v -> clearConsole());
+        btnBulkIndex.setOnClickListener(v -> handleBulkIndex());
+        btnBulkSearch.setOnClickListener(v -> handleBulkSearch());
     }
 
     // ─── Button handlers ─────────────────────────────────────────────────────────
@@ -252,7 +267,7 @@ public final class MainActivity extends AppCompatActivity {
                 long[]  outIds    = new long[SEARCH_K];
 
                 long t0 = System.nanoTime();
-                int count = index.search(query, SEARCH_K, outScores, outIds);
+                int count = index.search(query, SEARCH_K, outScores, outIds, getSelectedMaxThreads());
                 double ms = (System.nanoTime() - t0) / 1_000_000.0;
 
                 logSafe(String.format(Locale.US,
@@ -389,6 +404,8 @@ public final class MainActivity extends AppCompatActivity {
         btnSearch.setEnabled(enabled);
         btnDelete.setEnabled(enabled);
         btnSave.setEnabled(enabled);
+        btnBulkIndex.setEnabled(enabled);
+        btnBulkSearch.setEnabled(enabled);
     }
 
     private void setButtonsEnabledSafe(boolean enabled) {
@@ -429,5 +446,172 @@ public final class MainActivity extends AppCompatActivity {
         if (id == R.id.rb_4bit) return 4;
         if (id == R.id.rb_8bit) return 8;
         logError("Select a bit width"); return -1;
+    }
+
+    // ─── Bulk Benchmark Handlers ──────────────────────────────────────────────────
+
+    private float[] parseEmbeddingsFile(File file, int dim, int limit) throws IOException {
+        float[] data = new float[limit * dim];
+        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+            String line;
+            int lineCount = 0;
+            while ((line = reader.readLine()) != null && lineCount < limit) {
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                String[] parts = line.split("[,\\s]+");
+                if (parts.length < dim) {
+                    throw new IOException("Line " + (lineCount + 1) + " has " + parts.length + " values, expected " + dim);
+                }
+                int offset = lineCount * dim;
+                for (int i = 0; i < dim; i++) {
+                    data[offset + i] = Float.parseFloat(parts[i]);
+                }
+                lineCount++;
+            }
+            if (lineCount < limit) {
+                float[] truncated = new float[lineCount * dim];
+                System.arraycopy(data, 0, truncated, 0, lineCount * dim);
+                return truncated;
+            }
+        }
+        return data;
+    }
+
+    private void handleBulkIndex() {
+        if (!checkIndexOpen()) return;
+        setButtonsEnabled(false);
+        log("\n[Bulk Index] Searching for embeddings_dump.txt in Download folder...");
+
+        executor.execute(() -> {
+            try {
+                int dim = index.dim();
+                if (dim <= 0) { logError("Index dim not set. Create or Load first."); return; }
+
+                File downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                File file = new File(downloadDir, "embeddings_dump.txt");
+                if (!file.exists()) {
+                    file = new File("/sdcard/Download/embeddings_dump.txt");
+                }
+                if (!file.exists()) {
+                    logError("embeddings_dump.txt not found in Download folder. Please push it using:\n"
+                            + "  adb push embeddings_dump.txt /sdcard/Download/");
+                    return;
+                }
+
+                logSafe("[Bulk Index] Reading embeddings_dump.txt...");
+                long tStart = System.currentTimeMillis();
+                
+                int limit = 50000;
+                float[] vectors = parseEmbeddingsFile(file, dim, limit);
+                int count = vectors.length / dim;
+                long tParsed = System.currentTimeMillis() - tStart;
+                logSafe("[Bulk Index] Parsed " + count + " embeddings in " + tParsed + " ms.");
+
+                logSafe("[Bulk Index] Adding to index...");
+                long t0 = System.currentTimeMillis();
+                
+                long[] ids = new long[count];
+                for (int i = 0; i < count; i++) {
+                    ids[i] = i + 1;
+                }
+                
+                index.add(vectors, dim, ids);
+                long tAdd = System.currentTimeMillis() - t0;
+                logSafe("[Bulk Index] Added vectors in " + tAdd + " ms.");
+
+                logSafe("[Bulk Index] Preparing search caches (repacking)...");
+                long tPrepStart = System.currentTimeMillis();
+                index.prepare();
+                long tPrep = System.currentTimeMillis() - tPrepStart;
+                logSafe("[Bulk Index] Prepared search caches in " + tPrep + " ms.");
+                logSafe("[Bulk Index] ✓ Done. Total time: " + (System.currentTimeMillis() - tStart) + " ms. Index size: " + index.size());
+
+            } catch (Exception e) {
+                logError("Bulk Index failed: " + e.getMessage());
+            } finally {
+                setButtonsEnabledSafe(true);
+            }
+        });
+    }
+
+    private void handleBulkSearch() {
+        String path = etFilePath.getText().toString().trim();
+        if (TextUtils.isEmpty(path)) { logError("File path is required to load index."); return; }
+        File indexFile = new File(path);
+        if (!indexFile.exists()) {
+            logError("Index file does not exist at: " + path + ". Please save or create it first.");
+            return;
+        }
+
+        setButtonsEnabled(false);
+        log("\n[Bulk Search] Loading index from: " + path);
+
+        executor.execute(() -> {
+            try {
+                closeIndex();
+                index = TurboVecIndex.load(path);
+                int dim = index.dim();
+                logSafe("[Bulk Search] Loaded index of size " + index.size() + " (dim=" + dim + ")");
+
+                logSafe("[Bulk Search] Preparing search caches (repacking)...");
+                long tPrepStart = System.currentTimeMillis();
+                index.prepare();
+                long tPrep = System.currentTimeMillis() - tPrepStart;
+                logSafe("[Bulk Search] Prepared search caches in " + tPrep + " ms.");
+
+                File downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                File file = new File(downloadDir, "query_embeddings_dump.txt");
+                if (!file.exists()) {
+                    file = new File("/sdcard/Download/query_embeddings_dump.txt");
+                }
+                if (!file.exists()) {
+                    logError("query_embeddings_dump.txt not found in Download folder. Please push it using:\n"
+                            + "  adb push query_embeddings_dump.txt /sdcard/Download/");
+                    return;
+                }
+
+                logSafe("[Bulk Search] Reading query_embeddings_dump.txt...");
+                long tStart = System.currentTimeMillis();
+                
+                int limit = 1000;
+                float[] queries = parseEmbeddingsFile(file, dim, limit);
+                int nq = queries.length / dim;
+                long tParsed = System.currentTimeMillis() - tStart;
+                logSafe("[Bulk Search] Parsed " + nq + " query embeddings in " + tParsed + " ms.");
+
+                logSafe("[Bulk Search] Executing one-by-one search for " + nq + " queries (K=" + SEARCH_K + ")...");
+                
+                float[] singleQuery = new float[dim];
+                float[] singleScores = new float[SEARCH_K];
+                long[] singleIds = new long[SEARCH_K];
+
+                long t0 = System.nanoTime();
+                int threads = getSelectedMaxThreads();
+                for (int q = 0; q < nq; q++) {
+                    System.arraycopy(queries, q * dim, singleQuery, 0, dim);
+                    index.search(singleQuery, SEARCH_K, singleScores, singleIds, threads);
+                }
+                double ms = (System.nanoTime() - t0) / 1_000_000.0;
+
+                double qps = (nq / ms) * 1000.0;
+                logSafe(String.format(Locale.US,
+                        "[Bulk Search] ✓ Searched %d queries one-by-one in %.3f ms (avg: %.3f ms/query) · QPS: %.1f",
+                        nq, ms, ms / nq, qps));
+
+            } catch (Exception e) {
+                logError("Bulk Search failed: " + e.getMessage());
+            } finally {
+                setButtonsEnabledSafe(true);
+            }
+        });
+    }
+
+    private int getSelectedMaxThreads() {
+        try {
+            String val = etThreads.getText().toString().trim();
+            return val.isEmpty() ? 0 : Integer.parseInt(val);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 }

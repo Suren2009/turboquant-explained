@@ -621,6 +621,32 @@ use jni::objects::{JFloatArray, JLongArray, JObject, JValue};
 use jni::sys::{jboolean, jint, jlong, jobject};
 use turbovec::IdMapIndex;
 
+#[cfg(target_os = "android")]
+#[link(name = "log")]
+extern "C" {
+    pub fn __android_log_write(
+        prio: std::os::raw::c_int,
+        tag: *const std::os::raw::c_char,
+        text: *const std::os::raw::c_char,
+    ) -> std::os::raw::c_int;
+}
+
+pub fn android_log(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+        let tag = CString::new("TurboVecIndex").unwrap();
+        let message = CString::new(msg).unwrap();
+        unsafe {
+            __android_log_write(4, tag.as_ptr(), message.as_ptr()); // 4 = INFO
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        eprintln!("{msg}");
+    }
+}
+
 unsafe fn id_map_ref<'a>(handle: jlong) -> Result<&'a IdMapIndex, String> {
     if handle == 0 {
         return Err("native turbovec id-map handle is null".to_string());
@@ -759,6 +785,27 @@ pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapAdd(
     }
 }
 
+fn get_thread_pool(max_threads: usize) -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    if max_threads == 0 {
+        return None;
+    }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(usize, std::sync::Arc<rayon::ThreadPool>)>>> = std::sync::OnceLock::new();
+    let cache_mutex = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut cache = cache_mutex.lock().unwrap();
+    if let Some((cached_threads, ref pool)) = *cache {
+        if cached_threads == max_threads {
+            return Some(pool.clone());
+        }
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(max_threads)
+        .build()
+        .ok()?;
+    let pool_arc = std::sync::Arc::new(pool);
+    *cache = Some((max_threads, pool_arc.clone()));
+    Some(pool_arc)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearch(
     mut env: JNIEnv<'_>,
@@ -768,7 +815,9 @@ pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearch(
     k: jint,
     out_scores: JFloatArray<'_>,
     out_ids: JLongArray<'_>,
+    max_threads: jint,
 ) -> jint {
+    let start_init = Instant::now();
     let index = match unsafe { id_map_ref(handle) } {
         Ok(idx) => idx,
         Err(e) => {
@@ -776,6 +825,8 @@ pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearch(
             return 0;
         }
     };
+    let elapsed_init = start_init.elapsed().as_secs_f64() * 1000.0;
+    android_log(&format!("[nativeIdMapSearch] index instance creation took {:.6} ms", elapsed_init));
     let queries_vec = match read_float_array(&mut env, &queries) {
         Ok(v) => v,
         Err(e) => {
@@ -787,7 +838,21 @@ pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearch(
         throw_ex(&mut env, "java/lang/IllegalArgumentException", "k must be non-negative");
         return 0;
     }
-    let (scores, ids) = index.search(&queries_vec, k as usize);
+    let start = Instant::now();
+    let run_search = || {
+        index.search(&queries_vec, k as usize)
+    };
+    let (scores, ids) = if max_threads > 0 {
+        if let Some(pool) = get_thread_pool(max_threads as usize) {
+            pool.install(run_search)
+        } else {
+            run_search()
+        }
+    } else {
+        run_search()
+    };
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    android_log(&format!("[nativeIdMapSearch] index.search took {:.3} ms", elapsed));
     let count = scores.len() as jint;
     if count > 0 {
         if let Err(e) = env.set_float_array_region(&out_scores, 0, &scores) {
@@ -814,7 +879,9 @@ pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearchResu
     handle: jlong,
     queries: JFloatArray<'_>,
     k: jint,
+    max_threads: jint,
 ) -> jobject {
+    let start_init = Instant::now();
     let index = match unsafe { id_map_ref(handle) } {
         Ok(idx) => idx,
         Err(e) => {
@@ -822,6 +889,8 @@ pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearchResu
             return std::ptr::null_mut();
         }
     };
+    let elapsed_init = start_init.elapsed().as_secs_f64() * 1000.0;
+    android_log(&format!("[nativeIdMapSearchResult] index instance creation took {:.6} ms", elapsed_init));
     let queries_vec = match read_float_array(&mut env, &queries) {
         Ok(v) => v,
         Err(e) => {
@@ -834,7 +903,21 @@ pub extern "system" fn Java_com_turbovec_lib_TurboVecIndex_nativeIdMapSearchResu
         return std::ptr::null_mut();
     }
 
-    let (scores, ids) = index.search(&queries_vec, k as usize);
+    let start = Instant::now();
+    let run_search = || {
+        index.search(&queries_vec, k as usize)
+    };
+    let (scores, ids) = if max_threads > 0 {
+        if let Some(pool) = get_thread_pool(max_threads as usize) {
+            pool.install(run_search)
+        } else {
+            run_search()
+        }
+    } else {
+        run_search()
+    };
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    android_log(&format!("[nativeIdMapSearchResult] index.search took {:.3} ms", elapsed));
     let count = scores.len() as jint;
 
     // ── Build Java float[] scores ───────────────────────────────────────────
